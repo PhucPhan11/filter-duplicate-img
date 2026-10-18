@@ -8,13 +8,18 @@ from __future__ import annotations
 import hashlib
 import io
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import imagehash
 import rawpy
 from PIL import Image, ImageOps
 
 from .scanner import RAW_EXTENSIONS, ImageFile
+
+if TYPE_CHECKING:
+    from .ai.analysis import Analysis
 
 try:
     import pillow_heif
@@ -26,6 +31,9 @@ except ImportError:  # HEIC support is optional
 # JPEGs are decoded at reduced scale (never below this size) to keep hashing fast.
 _DRAFT_SIZE = (512, 512)
 _EXIF_ORIENTATION = 0x0112
+_EXIF_IFD = 0x8769
+_EXIF_DATETIME_ORIGINAL = 0x9003
+_EXIF_DATETIME = 0x0132
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +43,7 @@ class HashedImage:
     phash: int
     width: int
     height: int
+    analysis: Analysis | None = None  # only after an AI pass
 
     @property
     def pixels(self) -> int:
@@ -59,6 +68,15 @@ def _raw_preview(source: str | io.BytesIO) -> tuple[io.BytesIO | Image.Image, tu
         return Image.fromarray(thumb.data), full_size
 
 
+def _taken_at(exif: Image.Exif) -> float | None:
+    """EXIF capture time as a local timestamp, or None."""
+    value = exif.get_ifd(_EXIF_IFD).get(_EXIF_DATETIME_ORIGINAL) or exif.get(_EXIF_DATETIME)
+    try:
+        return datetime.strptime(str(value).strip(" \x00")[:19], "%Y:%m:%d %H:%M:%S").timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def load_upright(
     path: str | Path, data: bytes | None = None, min_size: tuple[int, int] = _DRAFT_SIZE
 ) -> tuple[Image.Image, int, int]:
@@ -66,6 +84,7 @@ def load_upright(
 
     Returns (image, width, height). The image may be smaller than the stated
     full size: JPEGs are decoded at reduced scale, though not below `min_size`.
+    The EXIF capture time, when there is one, is in `image.info["taken_at"]`.
     """
     source: str | io.BytesIO | Image.Image = io.BytesIO(data) if data is not None else str(path)
     full_size = None
@@ -75,10 +94,12 @@ def load_upright(
             return source, *full_size
     with Image.open(source) as img:
         width, height = img.size
-        if img.getexif().get(_EXIF_ORIENTATION, 1) in (5, 6, 7, 8):
+        exif = img.getexif()
+        if exif.get(_EXIF_ORIENTATION, 1) in (5, 6, 7, 8):
             width, height = height, width
         img.draft("RGB", min_size)
         upright = ImageOps.exif_transpose(img)
+        upright.info["taken_at"] = _taken_at(exif)
     return upright, *(full_size or (width, height))
 
 

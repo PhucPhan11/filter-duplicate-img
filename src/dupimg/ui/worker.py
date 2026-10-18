@@ -16,9 +16,10 @@ class ScanWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, folders: list[str], parent=None) -> None:
+    def __init__(self, folders: list[str], analyze: bool = False, parent=None) -> None:
         super().__init__(parent)
         self._folders = folders
+        self._analyze = analyze
         self._cancel = False
         self._last_report = 0.0
 
@@ -35,7 +36,7 @@ class ScanWorker(QThread):
         try:
             # The cache is opened here because SQLite connections belong to one thread.
             with HashCache() as cache:
-                result = run_scan(self._folders, cache, self._report, lambda: self._cancel)
+                result = run_scan(self._folders, cache, self._report, lambda: self._cancel, analyze=self._analyze)
         except ScanCancelled:
             self.cancelled.emit()
         except Exception as exc:

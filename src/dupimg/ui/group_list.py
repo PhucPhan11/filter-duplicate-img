@@ -30,7 +30,7 @@ class GroupList(QListWidget):
         self._groups = groups
         self._row_of = {str(group.keeper.file.path): row for row, group in enumerate(groups)}
         for group in groups:
-            kind = "exact copies" if group.kind == "exact" else "similar"
+            kind = {"exact": "exact copies", "similar": "similar", "scene": "same scene"}[group.kind]
             text = f"{len(group.images)} files · {kind}\n{human_size(group.reclaimable)} reclaimable"
             item = QListWidgetItem(text)
             item.setSizeHint(QSize(0, _ICON + 12))

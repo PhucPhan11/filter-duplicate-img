@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from itertools import combinations
+from pathlib import Path
 from typing import Literal
 
 from .hashing import HashedImage
-from .keeper import rank
+from .keeper import rank, suggested_removals
 
 DEFAULT_THRESHOLD = 6
 MAX_THRESHOLD = 16
+DEFAULT_SCENE_SIMILARITY = 0.92
+
+# (path, path, cosine similarity), as made by ai.scenes.scene_pairs
+ScenePair = tuple[Path, Path, float]
 
 
 def hamming(a: int, b: int) -> int:
@@ -76,8 +81,9 @@ class BKTree:
 @dataclass(frozen=True, slots=True)
 class DuplicateGroup:
     images: tuple[HashedImage, ...]  # best keeper first
-    kind: Literal["exact", "similar"]
+    kind: Literal["exact", "similar", "scene"]  # scene: linked by the AI, not by hashes alone
     max_distance: int
+    suggested: frozenset[Path] = field(default=frozenset(), compare=False)  # default removal marks
 
     @property
     def keeper(self) -> HashedImage:
@@ -85,8 +91,8 @@ class DuplicateGroup:
 
     @property
     def reclaimable(self) -> int:
-        """Bytes freed by removing everything except the suggested keeper."""
-        return sum(image.file.size for image in self.images[1:])
+        """Bytes freed by removing the files suggested for removal."""
+        return sum(image.file.size for image in self.images if image.file.path in self.suggested)
 
 
 def _max_distance(images: Sequence[HashedImage]) -> int:
@@ -96,11 +102,18 @@ def _max_distance(images: Sequence[HashedImage]) -> int:
     return max((hamming(a, b) for a, b in combinations(hashes, 2)), default=0)
 
 
-def build_groups(images: Sequence[HashedImage], threshold: int = DEFAULT_THRESHOLD) -> list[DuplicateGroup]:
+def build_groups(
+    images: Sequence[HashedImage],
+    threshold: int = DEFAULT_THRESHOLD,
+    scene_pairs: Iterable[ScenePair] = (),
+    scene_similarity: float = DEFAULT_SCENE_SIMILARITY,
+) -> list[DuplicateGroup]:
     """Group images whose bytes match or whose pHashes are within `threshold` bits.
 
-    Matches are transitive, so a group can chain A~B~C even when A and C are
-    further apart than the threshold. Largest reclaimable space comes first.
+    Pairs from `scene_pairs` at or above `scene_similarity` are linked too; a group
+    that needed such a link has kind "scene". Matches are transitive, so a group can
+    chain A~B~C even when A and C are further apart than the threshold. Largest
+    reclaimable space comes first.
     """
     links = UnionFind(len(images))
     by_sha: dict[str, int] = {}
@@ -117,16 +130,32 @@ def build_groups(images: Sequence[HashedImage], threshold: int = DEFAULT_THRESHO
                 links.union(by_phash[neighbour], index)
             tree.add(value)
 
-    members: dict[int, list[HashedImage]] = {}
-    for index, image in enumerate(images):
-        members.setdefault(links.find(index), []).append(image)
+    # Remember the hash-only grouping, to tell which groups the AI links created.
+    hash_group = [links.find(index) for index in range(len(images))]
+    index_of = {image.file.path: index for index, image in enumerate(images)}
+    for path_a, path_b, similarity in scene_pairs:
+        a, b = index_of.get(path_a), index_of.get(path_b)
+        if similarity >= scene_similarity and a is not None and b is not None:
+            links.union(a, b)
+
+    members: dict[int, list[int]] = {}
+    for index in range(len(images)):
+        members.setdefault(links.find(index), []).append(index)
 
     groups = []
-    for group in members.values():
-        if len(group) < 2:
+    for indexes in members.values():
+        if len(indexes) < 2:
             continue
+        group = [images[index] for index in indexes]
         digests = {image.sha256 for image in group}
-        exact = len(digests) == 1 and None not in digests
-        groups.append(DuplicateGroup(tuple(rank(group)), "exact" if exact else "similar", _max_distance(group)))
+        if len({hash_group[index] for index in indexes}) > 1:
+            kind = "scene"
+        elif len(digests) == 1 and None not in digests:
+            kind = "exact"
+        else:
+            kind = "similar"
+        ranked = tuple(rank(group))
+        suggested = suggested_removals(ranked, same_scene=kind == "scene")
+        groups.append(DuplicateGroup(ranked, kind, _max_distance(group), suggested))
     groups.sort(key=lambda group: (-group.reclaimable, str(group.keeper.file.path)))
     return groups

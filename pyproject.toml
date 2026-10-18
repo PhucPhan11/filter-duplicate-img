@@ -13,6 +13,14 @@ dependencies = [
     "rawpy>=0.27.1",
 ]
 
+[project.optional-dependencies]
+# Local AI: scene grouping and photo quality scoring (python -m dupimg works without it).
+ai = [
+    "numpy>=1.26",
+    "onnxruntime>=1.18",
+    "mediapipe>=0.10.14",
+]
+
 [project.gui-scripts]
 dupimg = "dupimg.__main__:main"
 

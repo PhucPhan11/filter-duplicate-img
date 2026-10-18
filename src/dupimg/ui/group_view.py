@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
+from ..core.ai.analysis import reasons, scores
 from ..core.grouping import DuplicateGroup
 from ..core.hashing import HashedImage
 from ..util import human_size
@@ -54,7 +55,7 @@ class _CardScrollArea(QScrollArea):
 class ImageCard(QFrame):
     remove_toggled = Signal(object, bool)  # Path, marked for removal
 
-    def __init__(self, image: HashedImage, suggested: bool, removed: bool, parent=None) -> None:
+    def __init__(self, image: HashedImage, suggested: bool, removed: bool, verdict: str = "", parent=None) -> None:
         super().__init__(parent)
         self.path = image.file.path
         self.setFrameShape(QFrame.Shape.StyledPanel)
@@ -91,6 +92,11 @@ class ImageCard(QFrame):
         layout = QVBoxLayout(self)
         for widget in (self.thumbnail, name, details, folder):
             layout.addWidget(widget)
+        if verdict:
+            ai_line = QLabel(verdict)
+            ai_line.setWordWrap(True)
+            ai_line.setToolTip("AI quality score: looks, focus, closed eyes and exposure, compared within this group.")
+            layout.addWidget(ai_line)
         layout.addStretch(1)
         layout.addWidget(self._toggle)
         layout.addWidget(reveal)
@@ -139,14 +145,24 @@ class GroupView(QWidget):
 
         if group.kind == "exact":
             self._title.setText(f"{len(group.images)} byte-identical files")
+        elif group.kind == "scene":
+            self._title.setText(f"{len(group.images)} photos of the same scene, taken moments apart (matched by AI)")
         else:
             self._title.setText(f"{len(group.images)} similar images (up to {group.max_distance} of 64 hash bits differ)")
+
+        verdicts = [""] * len(group.images)
+        if all(image.analysis for image in group.images):
+            analyses = [image.analysis for image in group.images]
+            sharpest = max(analysis.sharpness for analysis in analyses)
+            for index, (analysis, score) in enumerate(zip(analyses, scores(analyses))):
+                flaws = reasons(analysis, sharpest)
+                verdicts[index] = f"AI score {score:.1f}" + (f" · {', '.join(flaws)}" if flaws else "")
 
         row = QWidget()
         row_layout = QHBoxLayout(row)
         row_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         for index, image in enumerate(group.images):
-            card = ImageCard(image, suggested=index == 0, removed=image.file.path in removed)
+            card = ImageCard(image, suggested=index == 0, removed=image.file.path in removed, verdict=verdicts[index])
             card.remove_toggled.connect(self.remove_toggled)
             row_layout.addWidget(card)
             self._cards[str(image.file.path)] = card

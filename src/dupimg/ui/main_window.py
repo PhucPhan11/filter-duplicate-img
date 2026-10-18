@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -21,8 +23,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import ai
 from ..core.actions import remove_from_groups
-from ..core.grouping import DEFAULT_THRESHOLD, MAX_THRESHOLD, DuplicateGroup, build_groups
+from ..core.ai import models
+from ..core.grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, MAX_THRESHOLD, DuplicateGroup, ScenePair, build_groups
 from ..core.hashing import HashedImage
 from ..core.pipeline import ScanResult
 from ..core.scanner import Skipped
@@ -40,6 +44,7 @@ class MainWindow(QMainWindow):
         self.resize(1200, 760)
 
         self._images: list[HashedImage] = []
+        self._scene_pairs: list[ScenePair] = []
         self._groups: list[DuplicateGroup] = []
         self._skipped: Skipped = []
         # Files marked for removal, and the user's explicit choices (which survive regrouping).
@@ -74,6 +79,36 @@ class MainWindow(QMainWindow):
         slider_box.addWidget(self._slider_label)
         slider_box.addWidget(self._slider)
 
+        self._ai_box = QCheckBox("AI analysis")
+        if ai.installed():
+            self._ai_box.setToolTip(
+                "Score photos for focus, exposure, closed eyes and looks, and group\n"
+                "different shots of the same scene. Runs offline on this computer."
+            )
+        else:
+            self._ai_box.setEnabled(False)
+            self._ai_box.setToolTip("Needs the optional AI packages: uv sync --extra ai")
+        self._ai_box.toggled.connect(self._on_ai_toggled)
+        self._scene_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scene_slider.setRange(80, 99)
+        self._scene_slider.setValue(round(DEFAULT_SCENE_SIMILARITY * 100))
+        self._scene_slider.setFixedWidth(180)
+        self._scene_slider.setTracking(False)
+        self._scene_slider.setToolTip("How alike two photos taken within two minutes must look to count as the same scene.\n80 = loosest, 99 = strictest.")
+        self._scene_label = QLabel()
+        self._scene_slider.sliderMoved.connect(self._show_scene_similarity)
+        self._scene_slider.valueChanged.connect(self._on_scene_similarity_changed)
+        self._show_scene_similarity(self._scene_slider.value())
+        self._scene_controls = QWidget()
+        scene_box = QVBoxLayout(self._scene_controls)
+        scene_box.setContentsMargins(0, 0, 0, 0)
+        scene_box.addWidget(self._scene_label)
+        scene_box.addWidget(self._scene_slider)
+        self._scene_controls.setVisible(False)
+        ai_box = QVBoxLayout()
+        ai_box.addWidget(self._ai_box)
+        ai_box.addWidget(self._scene_controls)
+
         self._scan_button = QPushButton("Scan")
         self._scan_button.setMinimumHeight(48)
         self._scan_button.setMinimumWidth(100)
@@ -84,6 +119,8 @@ class MainWindow(QMainWindow):
         top.addLayout(folder_buttons)
         top.addSpacing(16)
         top.addLayout(slider_box)
+        top.addSpacing(16)
+        top.addLayout(ai_box)
         top.addSpacing(16)
         top.addWidget(self._scan_button)
 
@@ -143,8 +180,20 @@ class MainWindow(QMainWindow):
             if not folders:
                 return
 
+        analyze = self._ai_box.isChecked()
+        if analyze and (missing := models.missing()):
+            answer = QMessageBox.question(
+                self,
+                "Download AI models",
+                f"AI analysis needs {human_size(sum(model.size for model in missing))} of model files, downloaded once"
+                f" to {models.models_dir()}.\n\nPhotos are analysed on this computer and never uploaded.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Ok:
+                return
+
         self._set_scanning(True)
-        worker = ScanWorker(folders, self)
+        worker = ScanWorker(folders, analyze, self)
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_scan_done)
         worker.cancelled.connect(lambda: self.statusBar().showMessage("Scan cancelled.", 5000))
@@ -159,21 +208,29 @@ class MainWindow(QMainWindow):
         self._progress.setVisible(scanning)
         self._progress.setRange(0, 0)
         self._slider.setEnabled(not scanning)
+        self._ai_box.setEnabled(not scanning and ai.installed())
+        self._scene_slider.setEnabled(not scanning)
         for widget in self._folder_controls:
             widget.setEnabled(not scanning)
         self._update_totals()
 
     def _on_progress(self, phase: str, done: int, total: int) -> None:
-        if total:
+        if phase == "downloading":
+            # Bytes overflow the progress bar's int range on big files, so show per mille.
+            self._progress.setRange(0, 1000)
+            self._progress.setValue(done * 1000 // max(total, 1))
+            self._progress.setFormat(f"Downloading AI models {human_size(done)} / {human_size(total)}")
+        elif total:
             self._progress.setRange(0, total)
             self._progress.setValue(done)
-            self._progress.setFormat(f"Hashing {done} / {total}")
+            self._progress.setFormat(f"{phase.capitalize()} {done} / {total}")
         else:
             self._progress.setRange(0, 0)
             self.statusBar().showMessage(f"Found {done} images…")
 
     def _on_scan_done(self, result: ScanResult) -> None:
         self._images = result.images
+        self._scene_pairs = result.scene_pairs
         self._skipped = result.skipped
         self._overrides.clear()
         self._skipped_button.setText(f"{plural(len(self._skipped), 'file')} skipped")
@@ -201,6 +258,22 @@ class MainWindow(QMainWindow):
         if self._images:
             self._regroup()
 
+    def _show_scene_similarity(self, value: int) -> None:
+        self._scene_label.setText(f"Same-scene similarity: {value / 100:.2f}")
+
+    def _on_scene_similarity_changed(self, value: int) -> None:
+        self._show_scene_similarity(value)
+        if self._images:
+            self._regroup()
+
+    def _on_ai_toggled(self, checked: bool) -> None:
+        self._scene_controls.setVisible(checked)
+        if not self._images:
+            return
+        if checked and not any(image.analysis for image in self._images):
+            self.statusBar().showMessage("Press Scan again to run the AI analysis on these folders.", 8000)
+        self._regroup()
+
     def _regroup(self) -> None:
         """Rebuild groups from the hashes in memory and re-apply the user's choices."""
         current = self._current_group()
@@ -208,7 +281,12 @@ class MainWindow(QMainWindow):
 
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self._groups = build_groups(self._images, self._slider.value())
+            if self._ai_box.isChecked():
+                images, pairs = self._images, self._scene_pairs
+            else:  # without AI, rank and group exactly as before the analysis
+                images = [replace(image, analysis=None) if image.analysis else image for image in self._images]
+                pairs = []
+            self._groups = build_groups(images, self._slider.value(), pairs, self._scene_slider.value() / 100)
         finally:
             QGuiApplication.restoreOverrideCursor()
 
@@ -216,7 +294,7 @@ class MainWindow(QMainWindow):
         select = 0
         for row, group in enumerate(self._groups):
             paths = [image.file.path for image in group.images]
-            marked = {path for index, path in enumerate(paths) if self._overrides.get(path, index > 0)}
+            marked = {path for path in paths if self._overrides.get(path, path in group.suggested)}
             if len(marked) == len(paths):  # earlier choices must never empty a regrouped set
                 marked.discard(paths[0])
             self._remove |= marked

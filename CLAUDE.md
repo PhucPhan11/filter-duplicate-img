@@ -12,8 +12,9 @@ Dependencies are managed with `uv` (Python 3.11+ is the declared minimum, so avo
 
 ```bash
 uv sync                                        # install deps into .venv
+uv sync --extra ai                             # plus the optional AI packages (onnxruntime, mediapipe)
 uv run python -m dupimg                        # launch the GUI
-uv run python -m dupimg.core <folder> [--threshold N] [--no-cache]   # print groups, touches no files
+uv run python -m dupimg.core <folder> [--threshold N] [--no-cache] [--ai] [--scene-similarity F]   # print groups, touches no files
 uv run pytest                                  # all tests
 uv run pytest tests/test_core.py::test_groups_from_real_files       # one test
 uv run pytest -k keeper                        # tests matching a name
@@ -27,7 +28,7 @@ Two layers under `src/dupimg/`, with a hard rule: **`core/` never imports Qt**, 
 
 ### Data flow
 
-`scanner.scan` → `ImageFile(path, size, mtime_ns)` → `pipeline.run_scan` → `HashedImage(file, sha256, phash, width, height)` → `grouping.build_groups(images, threshold)` → `DuplicateGroup(images, kind, max_distance)` → `actions.remove_from_groups(groups, remove_paths)`.
+`scanner.scan` → `ImageFile(path, size, mtime_ns)` → `pipeline.run_scan` → `HashedImage(file, sha256, phash, width, height, analysis)` → `grouping.build_groups(images, threshold, scene_pairs, scene_similarity)` → `DuplicateGroup(images, kind, max_distance, suggested)` → `actions.remove_from_groups(groups, remove_paths)`.
 
 Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slow (disk + decode) and runs once; `build_groups` is pure and cheap, so the UI re-runs it on the in-memory `HashedImage` list each time the threshold slider moves.
 
@@ -36,13 +37,23 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 - **SHA-256 is conditional.** `run_scan` only computes a content hash for files that share a byte size with another file; otherwise `HashedImage.sha256` is `None`. A cache entry without a SHA is treated as a miss if the file now needs one.
 - **Every file gets a pHash**, including byte-identical copies. A group's `kind` is `"exact"` only when all members share one non-`None` SHA.
 - **Grouping is transitive** (union-find over a BK-tree of pHashes), so A~B~C can form one group even if A and C exceed the threshold. Threshold 0 still groups different files with an identical pHash.
-- **`DuplicateGroup.images[0]` is the suggested keeper.** Order comes from `keeper.rank` (pixels → lossless extension → file size → oldest mtime → shortest path). `reclaimable` and the UI's default keep/remove marks both rely on that ordering.
+- **`DuplicateGroup.images[0]` is the suggested keeper.** Order comes from `keeper.rank` (pixels → lossless extension → file size → oldest mtime → shortest path). `DuplicateGroup.suggested` (from `keeper.suggested_removals`) is the default removal set; `reclaimable` and the UI's default marks use it. For exact/similar groups it is everything but `images[0]`.
 - **Hashing functions must stay top-level and picklable** (`hashing.hash_file`): they run in a `ProcessPoolExecutor` (spawn on Windows). `hash_file` never raises; failures come back in the tuple's error slot and end up in `ScanResult.skipped`, and are not cached.
 - **Below `pipeline._INLINE_LIMIT` files, hashing runs in-process.** Tests monkeypatch this to 0 to exercise the pool, and monkeypatch `pipeline.hash_file` to count calls (which only works on the inline path).
 - **Pixel decoding must match between hashing and thumbnails**: both apply `ImageOps.exif_transpose` and use `img.draft` for JPEG speed. `core/hashing.py` registers the HEIC opener as an import side effect; `ui/thumbnails.py` imports it for that reason.
 - **Camera RAW goes through `hashing._raw_preview`** (rawpy): the embedded JPEG preview is hashed and shown, while width/height report the full sensor size. So a RAW and its same-shot JPEG group together, and `keeper.rank` puts the RAW first. Add new formats in `scanner.RAW_EXTENSIONS` / `IMAGE_EXTENSIONS`; all decoding (hashing and thumbnails) goes through `hashing.load_upright`.
 - **Scripts that call `run_scan` on more than `_INLINE_LIMIT` files must be real files with an `if __name__ == "__main__"` guard**, not stdin/heredocs, or the spawned workers crash.
 - **pHash is stored as hex text in SQLite** because it is an unsigned 64-bit value. The cache lives at `%LOCALAPPDATA%\dupimg\cache.db`, keyed by path with size + mtime_ns validation.
+
+### AI analysis (`core/ai/`, optional `ai` extra)
+
+`run_scan(..., analyze=True)` adds a pass after hashing: `ai.analyzer.analyze_images` decodes each image via `load_upright` (at `ANALYSIS_SIZE`), embeds it with CLIP ViT-B/32 (ONNX, `ai.embedding`), and measures focus, exposure, LAION aesthetic score and faces/closed eyes (`ai.quality`, MediaPipe). The result is an `ai.analysis.Analysis` on `HashedImage.analysis`; then `ai.scenes.scene_pairs` finds look-alike photos taken within `SCENE_WINDOW` seconds, stored in `ScanResult.scene_pairs`.
+
+- **Only `analyzer`, `embedding`, `quality` and `scenes` may import onnxruntime/mediapipe**, and nothing imports them at module level outside `core/ai/`. `ai.analysis` is pure Python because the keeper, cache and UI always import it; the app must run without the extra (`ai.installed()` gates the UI checkbox and the CLI flag).
+- **Inference runs in the scanning process, not the `ProcessPoolExecutor`**, so the model is loaded once; decoding is overlapped with threads. `FaceFinder` is not thread-safe.
+- **Models** are pinned by URL + SHA-256 in `ai.models` and downloaded to `%LOCALAPPDATA%\dupimg\models` on first use; the tiny aesthetic head ships as `core/ai/aesthetic_b32.npy` (weights then bias). Changing a model or how an `Analysis` is computed must bump `models.MODEL_VERSION`, which invalidates the `analysis` cache table.
+- **Kind `"scene"`** means the group needed an embedding link (its members span more than one hash-only component). `keeper.rank` with analyses splits a group into shots (same SHA or pHash ≤ `SHOT_DISTANCE`), orders shots by `ai.analysis.scores` (relative to the group, so only compare within one), and keeps the old file order inside a shot so a RAW stays ahead of its JPEG. For scene groups `suggested_removals` keeps the best file of every shot unless it is `REJECT_GAP` worse than the keeper or has a flaw the keeper lacks.
+- Tests in `tests/test_ai.py` fake the models (`models.missing`, `Embedder.embed`, `analyzer.faces_installed`); one test runs the real models only when they are already downloaded.
 
 ### Removal safety invariants (`core/actions.py`)
 
@@ -56,7 +67,7 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 
 ### UI state (`ui/main_window.py`)
 
-`MainWindow` owns all review state: `_images` (hashes from the last scan), `_groups` (derived), `_remove` (paths currently marked), and `_overrides` (the user's explicit keep/remove choices). `_regroup()` rebuilds `_groups` and recomputes `_remove` from keeper defaults plus `_overrides`, which is how user choices survive a threshold change. It also guarantees no group ends up fully marked.
+`MainWindow` owns all review state: `_images` (hashes from the last scan), `_scene_pairs`, `_groups` (derived), `_remove` (paths currently marked), and `_overrides` (the user's explicit keep/remove choices). `_regroup()` rebuilds `_groups` and recomputes `_remove` from keeper defaults plus `_overrides`, which is how user choices survive a threshold change. It also guarantees no group ends up fully marked. With the AI checkbox off it strips `analysis` and ignores scene pairs, so grouping and ranking are exactly the hash-only behaviour.
 
 Background work:
 

@@ -23,12 +23,24 @@ The **Similarity tolerance** slider sets how many of the 64 perceptual-hash bits
 
 Hashes are cached in `%LOCALAPPDATA%\dupimg\cache.db`, so later scans only read new or changed files.
 
+## AI analysis (optional)
+
+```bash
+uv sync --extra ai
+```
+
+Tick **AI analysis** before scanning. Everything runs offline on your computer; the first scan downloads about 90 MB of models to `%LOCALAPPDATA%\dupimg\models`.
+
+- **Better keeper:** each photo is scored for focus, exposure, closed eyes (MediaPipe face landmarks) and looks (LAION aesthetic score on CLIP). In a group, the best shot is suggested as the keeper, and the review pane shows each photo's score and problems ("blurry", "eyes closed", "overexposed", "too dark").
+- **Same-scene groups:** photos taken within two minutes of each other that CLIP sees as alike (burst shots, small changes of angle or pose) are grouped even when their hashes differ. These are different shots, so only the clearly worse ones are marked **Remove** by default. The **Same-scene similarity** slider (0.80–0.99, default 0.92) sets how alike they must be.
+
 ## Command-line preview
 
 Prints the groups without opening the GUI or touching any file:
 
 ```bash
 uv run python -m dupimg.core "C:\path\to\photos" --threshold 6
+uv run python -m dupimg.core "C:\path\to\photos" --ai --scene-similarity 0.92
 ```
 
 ## Tests

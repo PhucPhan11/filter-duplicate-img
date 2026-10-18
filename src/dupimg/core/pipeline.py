@@ -6,10 +6,11 @@ import os
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .cache import HashCache
+from .grouping import ScenePair
 from .hashing import HashedImage, HashResult, hash_file
 from .scanner import ImageFile, Skipped, scan
 
@@ -28,6 +29,7 @@ class ScanCancelled(Exception):
 class ScanResult:
     images: list[HashedImage] = field(default_factory=list)
     skipped: Skipped = field(default_factory=list)
+    scene_pairs: list[ScenePair] = field(default_factory=list)  # only after an AI pass
 
 
 def run_scan(
@@ -36,8 +38,13 @@ def run_scan(
     progress: Progress | None = None,
     cancel: Callable[[], bool] | None = None,
     workers: int | None = None,
+    analyze: bool = False,
 ) -> ScanResult:
-    """Find and hash all images under `folders`. Raises ScanCancelled if `cancel()` turns true."""
+    """Find and hash all images under `folders`. Raises ScanCancelled if `cancel()` turns true.
+
+    With `analyze`, also runs the AI pass (needs the `ai` extra), downloading the
+    models first if they are missing, and finds same-scene pairs.
+    """
 
     def report(phase: str, done: int, total: int) -> None:
         if progress:
@@ -105,4 +112,51 @@ def run_scan(
         # Keep what was hashed so far, even when cancelled.
         if cache:
             cache.commit()
+
+    if analyze:
+        _analyze(result, cache, report, check_cancel)
     return result
+
+
+def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, check_cancel: Callable[[], None]) -> None:
+    from .ai import models
+    from .ai.analyzer import analyze_images
+    from .ai.scenes import scene_pairs
+
+    if missing := models.missing():
+        models.download(missing, lambda done, total: report("downloading", done, total), lambda: check_cancel() or False)
+
+    found = {}
+    todo = []
+    for image in result.images:
+        cached = cache.get_analysis(image.file, models.MODEL_VERSION) if cache else None
+        if cached:
+            found[image.file.path] = cached
+        else:
+            todo.append(image)
+    report("analyzing", len(found), len(result.images))
+
+    def store(image: HashedImage, analysis) -> None:
+        if cache:
+            cache.put_analysis(image.file, models.MODEL_VERSION, analysis)
+
+    cancelled = False
+
+    def poll() -> bool:
+        nonlocal cancelled
+        try:
+            check_cancel()
+        except ScanCancelled:
+            cancelled = True
+        return cancelled
+
+    try:
+        fresh = analyze_images(todo, lambda done, _total: report("analyzing", len(found) + done, len(result.images)), poll, store)
+    finally:
+        if cache:
+            cache.commit()  # keep finished analyses, even when cancelled
+    if cancelled:
+        raise ScanCancelled
+    found.update(fresh)
+    result.images = [replace(image, analysis=found.get(image.file.path)) for image in result.images]
+    result.scene_pairs = scene_pairs(result.images)
