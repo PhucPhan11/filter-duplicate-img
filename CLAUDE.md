@@ -91,3 +91,17 @@ There are no GUI tests in `tests/`. To exercise the window without a display, se
 ## Not yet built
 
 PyInstaller `.exe` packaging (`__main__.main` already calls `multiprocessing.freeze_support()` for it).
+
+## graphify
+
+`graphify-out/` holds a knowledge graph of this repo: code structure, plus concepts from `CLAUDE.md` and `README.md`. Use it to find your way around, then confirm in the source. If `graphify-out/graph.json` or the `graphify` command is missing, search and read files as usual.
+
+- **Use the graph first** for questions that span modules: how parts connect, what a change could affect, or which code a documented rule applies to. Tell subagents exploring such questions to do the same.
+- **Skip it** when you already know the file or exact name, or need exact text. This repo is small, so reading or searching directly is often quicker. This applies even when a graphify hook reminder appears.
+- **Commands:**
+  - `graphify explain "<name>"`: show one node and its links, e.g. `graphify explain "remove_from_groups"`. Start here when you know a name.
+  - `graphify path "<A>" "<B>"`: show how two nodes connect, e.g. `graphify path "ReviewSession" "build_groups"`. The shortest path may only follow imports, so it doesn't prove that one calls the other.
+  - `graphify query "<names>"`: find related code. It matches words, not meaning, so use names from this project (`remove_from_groups removal safety`), not a general question ("how does the app avoid deleting every copy" finds unrelated code). Check that the `Start:` nodes fit your question. If not, try other names or search the files. The default budget is about 2,000 tokens. If the output says `TRUNCATED`, some nodes were left out: try `--depth 1` before raising `--budget`. Complete answers can go over the budget (this example takes about 4,500 tokens at `--depth 1`), so prefer `explain` for a single name.
+  - `graphify-out/GRAPH_REPORT.md`: overview of the main nodes and communities. Read it only for broad architecture questions. Don't read `graph.json` or `graph.html` whole.
+- **Check before relying on it.** `EXTRACTED` links come directly from the code or docs. `INFERRED` links are guesses, so check them in the source. A missing link doesn't prove there's no connection: the graph keeps only one link per pair of nodes. If the graph and the source disagree, trust the source. For the rules in this file, especially removal safety, read the rule and its code directly.
+- **Keep it current.** After changing code, run `graphify update .` (no LLM needed). It keeps the doc concepts but can regroup communities and replace their names with code names, so don't rely on community names. It doesn't re-read the meaning of the docs: after substantial changes to `CLAUDE.md` or `README.md`, suggest `/graphify . --update`, which uses tokens. Don't run that, or `graphify label`, unless the user asks.
