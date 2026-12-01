@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from itertools import combinations
 
 from .ai import analysis as ai
 from .hashing import HashedImage
 from .scanner import RAW_EXTENSIONS
+from .structures import UnionFind, hamming
 
 LOSSLESS_EXTENSIONS = RAW_EXTENSIONS | {".png", ".bmp", ".tif", ".tiff"}
 # Files whose pHashes are this close are copies of one shot, not separate shots.
@@ -32,28 +34,20 @@ def shots(images: Sequence[HashedImage]) -> list[list[HashedImage]]:
 
     Each shot is ordered best file first; shots come in input order of their first member.
     """
-    shot_of = list(range(len(images)))
-
-    def find(index: int) -> int:
-        while shot_of[index] != index:
-            shot_of[index] = shot_of[shot_of[index]]
-            index = shot_of[index]
-        return index
-
+    links = UnionFind(len(images))
     first_with: dict[object, int] = {}
     for index, image in enumerate(images):
         for key in (image.sha256, image.phash):
             if key is not None:
-                shot_of[find(index)] = find(first_with.setdefault(key, index))
+                links.union(first_with.setdefault(key, index), index)
     if len(images) <= _PAIRWISE_LIMIT:
-        for a in range(len(images)):
-            for b in range(a + 1, len(images)):
-                if (images[a].phash ^ images[b].phash).bit_count() <= SHOT_DISTANCE:
-                    shot_of[find(b)] = find(a)
+        for a, b in combinations(range(len(images)), 2):
+            if hamming(images[a].phash, images[b].phash) <= SHOT_DISTANCE:
+                links.union(a, b)
 
     members: dict[int, list[HashedImage]] = {}
     for index, image in enumerate(images):
-        members.setdefault(find(index), []).append(image)
+        members.setdefault(links.find(index), []).append(image)
     return [sorted(shot, key=_rank_key) for shot in members.values()]
 
 

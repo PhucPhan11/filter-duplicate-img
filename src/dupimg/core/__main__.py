@@ -6,20 +6,13 @@ import argparse
 
 from ..util import human_size, plural
 from . import ai
-from .ai.analysis import reasons, scores
+from .ai.analysis import assess
 from .cache import HashCache
-from .grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, build_groups
-from .pipeline import run_scan
+from .grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, DuplicateGroup, build_groups
+from .pipeline import ScanResult, run_scan
 
 
-def _show_download(phase: str, done: int, total: int) -> None:
-    if phase == "downloading":
-        print(f"\rDownloading AI models: {human_size(done)} / {human_size(total)}", end="", flush=True)
-        if done == total:
-            print()
-
-
-def main() -> None:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m dupimg.core", description=__doc__)
     parser.add_argument("folders", nargs="+")
     parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
@@ -29,31 +22,56 @@ def main() -> None:
     args = parser.parse_args()
     if args.ai and not ai.installed():
         parser.error("--ai needs the ai extra: uv sync --extra ai")
+    return args
 
+
+def _show_download(phase: str, done: int, total: int) -> None:
+    if phase == "downloading":
+        print(f"\rDownloading AI models: {human_size(done)} / {human_size(total)}", end="", flush=True)
+        if done == total:
+            print()
+
+
+def _scan(args: argparse.Namespace) -> ScanResult:
     cache = None if args.no_cache else HashCache()
     try:
-        result = run_scan(args.folders, cache, progress=_show_download, analyze=args.ai)
+        return run_scan(args.folders, cache, progress=_show_download, analyze=args.ai)
     finally:
         if cache:
             cache.close()
 
-    groups = build_groups(result.images, args.threshold, result.scene_pairs, args.scene_similarity)
-    for number, group in enumerate(groups, 1):
-        print(f"\nGroup {number}: {group.kind}, distance <= {group.max_distance}, {human_size(group.reclaimable)} reclaimable")
-        analysed = all(image.analysis for image in group.images)
-        quality = scores([image.analysis for image in group.images]) if analysed else []
-        sharpest = max(image.analysis.sharpness for image in group.images) if analysed else 0.0
-        for index, image in enumerate(group.images):
-            mark = "remove" if image.file.path in group.suggested else "keep  "
-            note = ""
-            if analysed:
-                flaws = ", ".join(reasons(image.analysis, sharpest))
-                note = f"  score {quality[index]:5.2f}" + (f" ({flaws})" if flaws else "")
-            print(f"  {mark} {image.width}x{image.height} {human_size(image.file.size):>9}  {image.file.path}{note}")
+
+def _quality_notes(group: DuplicateGroup) -> list[str]:
+    """One AI note per image; all empty unless every image was analysed."""
+    if not all(image.analysis for image in group.images):
+        return [""] * len(group.images)
+    return [
+        f"  score {score:5.2f}" + (f" ({', '.join(flaws)})" if flaws else "")
+        for score, flaws in assess([image.analysis for image in group.images])
+    ]
+
+
+def _print_group(number: int, group: DuplicateGroup) -> None:
+    print(f"\nGroup {number}: {group.kind}, distance <= {group.max_distance}, {human_size(group.reclaimable)} reclaimable")
+    for image, note in zip(group.images, _quality_notes(group)):
+        mark = "remove" if image.file.path in group.suggested else "keep  "
+        print(f"  {mark} {image.width}x{image.height} {human_size(image.file.size):>9}  {image.file.path}{note}")
+
+
+def _print_summary(result: ScanResult, groups: list[DuplicateGroup]) -> None:
     total = sum(group.reclaimable for group in groups)
     print(f"\n{len(result.images)} images, {plural(len(groups), 'group')}, {human_size(total)} reclaimable, {len(result.skipped)} skipped")
     for path, reason in result.skipped:
         print(f"  skipped {path}: {reason}")
+
+
+def main() -> None:
+    args = _parse_args()
+    result = _scan(args)
+    groups = build_groups(result.images, args.threshold, result.scene_pairs, args.scene_similarity)
+    for number, group in enumerate(groups, 1):
+        _print_group(number, group)
+    _print_summary(result, groups)
 
 
 if __name__ == "__main__":

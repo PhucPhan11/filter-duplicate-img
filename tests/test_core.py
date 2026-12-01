@@ -6,11 +6,12 @@ import io
 
 from dupimg.core import actions, hashing, pipeline
 from dupimg.core.cache import HashCache
-from dupimg.core.grouping import BKTree, build_groups, hamming
+from dupimg.core.grouping import build_groups
 from dupimg.core.hashing import HashedImage, hash_file, perceptual_hash
 from dupimg.core.keeper import rank
 from dupimg.core.pipeline import ScanCancelled, run_scan
 from dupimg.core.scanner import ImageFile, scan
+from dupimg.core.structures import BKTree, hamming
 
 
 def names(images) -> set[str]:

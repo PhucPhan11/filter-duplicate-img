@@ -70,3 +70,9 @@ def reasons(analysis: Analysis, sharpest: float) -> list[str]:
     if analysis.shadows >= CLIPPED:
         found.append("too dark")
     return found
+
+
+def assess(analyses: Sequence[Analysis]) -> list[tuple[float, list[str]]]:
+    """The (score, reasons) of each photo, judged against the others."""
+    sharpest = max((analysis.sharpness for analysis in analyses), default=0.0)
+    return [(score, reasons(analysis, sharpest)) for analysis, score in zip(analyses, scores(analyses))]

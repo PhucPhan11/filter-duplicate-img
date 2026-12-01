@@ -47,6 +47,24 @@ def _batches(images: Sequence[HashedImage]) -> Iterator[list[tuple[HashedImage, 
             yield batch
 
 
+def _analyze_one(
+    picture: Image.Image, taken_at: float, embedding: np.ndarray, score: float, finder: FaceFinder | None
+) -> Analysis:
+    pixels = grey(picture)
+    faces = finder.find(picture) if finder else None
+    highlights, shadows = exposure(pixels)
+    return Analysis(
+        embedding=embedding.astype("<f2").tobytes(),
+        sharpness=sharpness(pixels, faces.boxes if faces else []),
+        highlights=highlights,
+        shadows=shadows,
+        aesthetic=float(score),
+        faces=faces.count if faces else 0,
+        eyes_closed=faces.eyes_closed if faces else 0.0,
+        taken_at=taken_at,
+    )
+
+
 def analyze_images(
     images: Sequence[HashedImage],
     progress: Progress | None = None,
@@ -69,19 +87,7 @@ def analyze_images(
             embeddings = embedder.embed([picture for _image, picture, _taken in decoded])
             scores = aesthetic(embeddings)
             for (image, picture, taken_at), embedding, score in zip(decoded, embeddings, scores):
-                pixels = grey(picture)
-                faces = finder.find(picture) if finder else None
-                highlights, shadows = exposure(pixels)
-                analysis = Analysis(
-                    embedding=embedding.astype("<f2").tobytes(),
-                    sharpness=sharpness(pixels, faces.boxes if faces else []),
-                    highlights=highlights,
-                    shadows=shadows,
-                    aesthetic=float(score),
-                    faces=faces.count if faces else 0,
-                    eyes_closed=faces.eyes_closed if faces else 0.0,
-                    taken_at=taken_at,
-                )
+                analysis = _analyze_one(picture, taken_at, embedding, score, finder)
                 results[image.file.path] = analysis
                 if on_result:
                     on_result(image, analysis)

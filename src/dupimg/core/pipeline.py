@@ -8,17 +8,24 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .cache import HashCache
 from .grouping import ScenePair
 from .hashing import HashedImage, HashResult, hash_file
 from .scanner import ImageFile, Skipped, scan
 
+if TYPE_CHECKING:
+    from .ai.analysis import Analysis
+
 # Below this many files, hashing in-process beats starting a worker pool.
 _INLINE_LIMIT = 32
 _COMMIT_EVERY = 500
 
 Progress = Callable[[str, int, int], None]  # phase, done, total (0 = unknown)
+CheckCancel = Callable[[], None]  # raises ScanCancelled once the scan is cancelled
+Record = Callable[[ImageFile, HashResult], None]
+HashJob = tuple[ImageFile, bool]  # file, whether it needs a SHA-256
 
 
 class ScanCancelled(Exception):
@@ -55,59 +62,14 @@ def run_scan(
             raise ScanCancelled
 
     result = ScanResult()
-    files: list[ImageFile] = []
-    for file in scan(folders, result.skipped):
-        check_cancel()
-        files.append(file)
-        if len(files) % 200 == 0:
-            report("scanning", len(files), 0)
-
-    # A content hash can only match between files of the same size.
-    size_counts = Counter(file.size for file in files)
-    todo: list[tuple[ImageFile, bool]] = []
-    for file in files:
-        need_sha = size_counts[file.size] > 1
-        cached = cache.get(file) if cache else None
-        if cached and (cached.sha256 or not need_sha):
-            result.images.append(cached)
-        else:
-            todo.append((file, need_sha))
-
-    total = len(files)
-    done = len(result.images)
-    report("hashing", done, total)
-
-    def record(file: ImageFile, hashed: HashResult) -> None:
-        nonlocal done
-        _path, sha, phash, width, height, error = hashed
-        if error:
-            result.skipped.append((file.path, error))
-        else:
-            image = HashedImage(file, sha, phash, width, height)
-            result.images.append(image)
-            if cache:
-                cache.put(image)
-                if done % _COMMIT_EVERY == 0:
-                    cache.commit()
-        done += 1
-        report("hashing", done, total)
-
+    files = _find_files(folders, result.skipped, report, check_cancel)
+    result.images, jobs = _split_cached(files, cache)
+    recorder = _HashRecorder(result, cache, report, total=len(files))
     try:
-        if len(todo) <= _INLINE_LIMIT:
-            for file, need_sha in todo:
-                check_cancel()
-                record(file, hash_file(str(file.path), need_sha))
+        if len(jobs) <= _INLINE_LIMIT:
+            _hash_inline(jobs, recorder.record, check_cancel)
         else:
-            workers = workers or max(1, (os.cpu_count() or 2) - 1)
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(hash_file, str(file.path), need_sha): file for file, need_sha in todo}
-                try:
-                    for future in as_completed(futures):
-                        check_cancel()
-                        record(futures[future], future.result())
-                except BaseException:
-                    pool.shutdown(wait=True, cancel_futures=True)
-                    raise
+            _hash_in_pool(jobs, recorder.record, check_cancel, workers)
     finally:
         # Keep what was hashed so far, even when cancelled.
         if cache:
@@ -118,7 +80,89 @@ def run_scan(
     return result
 
 
-def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, check_cancel: Callable[[], None]) -> None:
+# --- finding and hashing files ---------------------------------------------
+
+
+def _find_files(
+    folders: Iterable[str | Path], skipped: Skipped, report: Progress, check_cancel: CheckCancel
+) -> list[ImageFile]:
+    files: list[ImageFile] = []
+    for file in scan(folders, skipped):
+        check_cancel()
+        files.append(file)
+        if len(files) % 200 == 0:
+            report("scanning", len(files), 0)
+    return files
+
+
+def _split_cached(files: list[ImageFile], cache: HashCache | None) -> tuple[list[HashedImage], list[HashJob]]:
+    """Return the images whose hashes are already cached, and the files still to hash."""
+    # A content hash can only match between files of the same size.
+    size_counts = Counter(file.size for file in files)
+    images: list[HashedImage] = []
+    jobs: list[HashJob] = []
+    for file in files:
+        need_sha = size_counts[file.size] > 1
+        cached = cache.get(file) if cache else None
+        if cached and (cached.sha256 or not need_sha):
+            images.append(cached)
+        else:
+            jobs.append((file, need_sha))
+    return images, jobs
+
+
+class _HashRecorder:
+    """Adds each finished hash to the result and the cache, and reports progress."""
+
+    def __init__(self, result: ScanResult, cache: HashCache | None, report: Progress, total: int) -> None:
+        self._result = result
+        self._cache = cache
+        self._report = report
+        self._total = total
+        self._done = len(result.images)  # images that came from the cache
+        self._report("hashing", self._done, total)
+
+    def record(self, file: ImageFile, hashed: HashResult) -> None:
+        _path, sha, phash, width, height, error = hashed
+        if error:
+            self._result.skipped.append((file.path, error))
+        else:
+            self._add(HashedImage(file, sha, phash, width, height))
+        self._done += 1
+        self._report("hashing", self._done, self._total)
+
+    def _add(self, image: HashedImage) -> None:
+        self._result.images.append(image)
+        if self._cache:
+            self._cache.put(image)
+            if self._done % _COMMIT_EVERY == 0:
+                self._cache.commit()
+
+
+def _hash_inline(jobs: list[HashJob], record: Record, check_cancel: CheckCancel) -> None:
+    for file, need_sha in jobs:
+        check_cancel()
+        record(file, hash_file(str(file.path), need_sha))
+
+
+def _hash_in_pool(jobs: list[HashJob], record: Record, check_cancel: CheckCancel, workers: int | None) -> None:
+    workers = workers or max(1, (os.cpu_count() or 2) - 1)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(hash_file, str(file.path), need_sha): file for file, need_sha in jobs}
+        try:
+            for future in as_completed(futures):
+                check_cancel()
+                record(futures[future], future.result())
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+
+
+# --- AI pass ---------------------------------------------------------------
+
+
+def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, check_cancel: CheckCancel) -> None:
+    """Add an AI analysis to each image in `result`, then find same-scene pairs."""
     from .ai import models
     from .ai.analyzer import analyze_images
     from .ai.scenes import scene_pairs
@@ -126,17 +170,11 @@ def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, chec
     if missing := models.missing():
         models.download(missing, lambda done, total: report("downloading", done, total), lambda: check_cancel() or False)
 
-    found = {}
-    todo = []
-    for image in result.images:
-        cached = cache.get_analysis(image.file, models.MODEL_VERSION) if cache else None
-        if cached:
-            found[image.file.path] = cached
-        else:
-            todo.append(image)
-    report("analyzing", len(found), len(result.images))
+    found, todo = _split_analysed(result.images, cache, models.MODEL_VERSION)
+    total = len(result.images)
+    report("analyzing", len(found), total)
 
-    def store(image: HashedImage, analysis) -> None:
+    def store(image: HashedImage, analysis: Analysis) -> None:
         if cache:
             cache.put_analysis(image.file, models.MODEL_VERSION, analysis)
 
@@ -151,7 +189,7 @@ def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, chec
         return cancelled
 
     try:
-        fresh = analyze_images(todo, lambda done, _total: report("analyzing", len(found) + done, len(result.images)), poll, store)
+        fresh = analyze_images(todo, lambda done, _total: report("analyzing", len(found) + done, total), poll, store)
     finally:
         if cache:
             cache.commit()  # keep finished analyses, even when cancelled
@@ -160,3 +198,18 @@ def _analyze(result: ScanResult, cache: HashCache | None, report: Progress, chec
     found.update(fresh)
     result.images = [replace(image, analysis=found.get(image.file.path)) for image in result.images]
     result.scene_pairs = scene_pairs(result.images)
+
+
+def _split_analysed(
+    images: list[HashedImage], cache: HashCache | None, model_version: str
+) -> tuple[dict[Path, Analysis], list[HashedImage]]:
+    """Return the analyses already cached, by path, and the images still to analyse."""
+    found: dict[Path, Analysis] = {}
+    todo: list[HashedImage] = []
+    for image in images:
+        cached = cache.get_analysis(image.file, model_version) if cache else None
+        if cached:
+            found[image.file.path] = cached
+        else:
+            todo.append(image)
+    return found, todo
