@@ -16,6 +16,7 @@ uv sync --extra ai                             # plus the optional AI packages (
 uv run python -m dupimg                        # launch the GUI
 uv run python -m dupimg.core <folder> [--threshold N] [--no-cache] [--ai] [--scene-similarity F]   # print groups, touches no files
 uv run pytest                                  # all tests
+uv run --extra ai pytest --cov                 # all tests with line + branch coverage; fails at 95% or below (needs the AI packages)
 uv run pytest tests/test_core.py::test_groups_from_real_files       # one test
 uv run pytest -k keeper                        # tests matching a name
 ```
@@ -40,19 +41,21 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 - **`DuplicateGroup.images[0]` is the suggested keeper.** Order comes from `keeper.rank` (pixels → lossless extension → file size → oldest mtime → shortest path). `DuplicateGroup.suggested` (from `keeper.suggested_removals`) is the default removal set; `reclaimable` and the UI's default marks use it. For exact/similar groups it is everything but `images[0]`.
 - **Hashing functions must stay top-level and picklable** (`hashing.hash_file`): they run in a `ProcessPoolExecutor` (spawn on Windows). `hash_file` never raises; failures come back in the tuple's error slot and end up in `ScanResult.skipped`, and are not cached.
 - **Below `pipeline._INLINE_LIMIT` files, hashing runs in-process.** Tests monkeypatch this to 0 to exercise the pool, and monkeypatch `pipeline.hash_file` to count calls (which only works on the inline path). Keep both names, and the code that uses them, in `pipeline.py`.
+- **On Windows a pool may have at most 61 processes**, or `ProcessPoolExecutor` raises; `_hash_in_pool` caps it.
 - **Pixel decoding must match between hashing and thumbnails**: both apply `ImageOps.exif_transpose` and use `img.draft` for JPEG speed. `core/hashing.py` registers the HEIC opener as an import side effect; `ui/thumbnails.py` imports it for that reason.
 - **Camera RAW goes through `hashing._raw_preview`** (rawpy): the embedded JPEG preview is hashed and shown, while width/height report the full sensor size. So a RAW and its same-shot JPEG group together, and `keeper.rank` puts the RAW first. Add new formats in `scanner.RAW_EXTENSIONS` / `IMAGE_EXTENSIONS`; all decoding (hashing and thumbnails) goes through `hashing.load_upright`.
 - **Scripts that call `run_scan` on more than `_INLINE_LIMIT` files must be real files with an `if __name__ == "__main__"` guard**, not stdin/heredocs, or the spawned workers crash.
-- **pHash is stored as hex text in SQLite** because it is an unsigned 64-bit value. The cache lives at `%LOCALAPPDATA%\dupimg\cache.db`, keyed by path with size + mtime_ns validation.
+- **pHash is stored as hex text in SQLite** because it is an unsigned 64-bit value. The cache lives at `%LOCALAPPDATA%\dupimg\cache.db`, keyed by path with size + mtime_ns validation. A file that is not a database is renamed to `cache.db.broken-N` (never deleted) and replaced; an `OperationalError`, such as a locked database, is raised and leaves the file alone.
 
 ### AI analysis (`core/ai/`, optional `ai` extra)
 
 `run_scan(..., analyze=True)` adds a pass after hashing: `ai.analyzer.analyze_images` decodes each image via `load_upright` (at `ANALYSIS_SIZE`), embeds it with CLIP ViT-B/32 (ONNX, `ai.embedding`), and measures focus, exposure, LAION aesthetic score and faces/closed eyes (`ai.quality`, MediaPipe). The result is an `ai.analysis.Analysis` on `HashedImage.analysis`; then `ai.scenes.scene_pairs` finds look-alike photos taken within `SCENE_WINDOW` seconds, stored in `ScanResult.scene_pairs`.
 
 - **Only `analyzer`, `embedding`, `quality` and `scenes` may import onnxruntime/mediapipe**, and nothing imports them at module level outside `core/ai/`. `ai.analysis` is pure Python because the keeper, cache and UI always import it (its `assess` gives the scores and flaws shown by both the UI and the CLI); the app must run without the extra (`ai.installed()` gates the UI checkbox and the CLI flag).
-- **Inference runs in the scanning process, not the `ProcessPoolExecutor`**, so the model is loaded once; decoding is overlapped with threads. `FaceFinder` is not thread-safe.
+- **Inference runs in the scanning process, not the `ProcessPoolExecutor`**, so the model is loaded once; decoding is overlapped with threads, at most `_BATCHES_AHEAD` batches ahead because decoded photos are large. `FaceFinder` is not thread-safe.
+- **`Embedder` runs one image at a time.** The model is dynamically quantised, so in a batch each image changes the scores of the others.
 - **Models** are pinned by URL + SHA-256 in `ai.models` and downloaded to `%LOCALAPPDATA%\dupimg\models` on first use; the tiny aesthetic head ships as `core/ai/aesthetic_b32.npy` (weights then bias). Changing a model or how an `Analysis` is computed must bump `models.MODEL_VERSION`, which invalidates the `analysis` cache table.
-- **Kind `"scene"`** means the group needed an embedding link (its members span more than one hash-only component). `keeper.rank` with analyses splits a group into shots (same SHA or pHash ≤ `SHOT_DISTANCE`), orders shots by `ai.analysis.scores` (relative to the group, so only compare within one), and keeps the old file order inside a shot so a RAW stays ahead of its JPEG. For scene groups `suggested_removals` keeps the best file of every shot unless it is `REJECT_GAP` worse than the keeper or has a flaw the keeper lacks.
+- **Kind `"scene"`** means the group needed an embedding link (its members span more than one hash-only component). `keeper.rank` with analyses splits a group into shots (same SHA or pHash ≤ `SHOT_DISTANCE`), orders shots by `ai.analysis.scores` (relative to the group, so only compare within one). Inside a shot, `keeper.shots` puts much blurrier copies last and otherwise keeps the old file order, so a RAW stays ahead of its JPEG. `rank` and `suggested_removals` must both use that order, or a shot's only sharp file can be suggested for removal. For scene groups `suggested_removals` keeps the best file of every shot unless it is `REJECT_GAP` worse than the keeper or has a flaw the keeper lacks; if any photo was not analysed, it keeps the best file of every shot.
 - Tests in `tests/test_ai.py` fake the models (`models.missing`, `Embedder.embed`, `analyzer.faces_installed`); one test runs the real models only when they are already downloaded.
 
 ### Removal safety invariants (`core/actions.py`)
@@ -60,7 +63,7 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 These are enforced in the core, not just the UI, and are covered by tests. Preserve them:
 
 - The only removal path is `send2trash`; there is no permanent delete.
-- A group is skipped entirely unless at least one file *not* marked for removal still exists on disk.
+- A group is skipped entirely unless at least one file *not* marked for removal still has the size and mtime it had when scanned. Existing is not enough: a replaced file may not be a copy.
 - A file whose size or mtime changed since the scan is left alone and reported in `TrashResult.failed`.
 
 Tests monkeypatch `actions.send2trash`; do not let tests send real files to the Recycle Bin.
@@ -82,11 +85,16 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 Background work:
 
 - `ui/worker.py` `ScanWorker` (QThread) runs `run_scan` and opens the `HashCache` inside the thread, since SQLite connections are thread-bound.
-- `ui/thumbnails.py` `ThumbnailLoader.get(path, size)` returns a pixmap if cached, otherwise `None` and later emits `loaded(path, size)`; a null pixmap means the image could not be decoded. `GroupList` only requests icons for rows currently on screen.
+- `ui/thumbnails.py` `ThumbnailLoader.get(path, size)` returns a pixmap if cached, otherwise `None` and later emits `loaded(path, size)`; a null pixmap means the image could not be decoded. `clear()` runs after every scan because files may have changed; results that were still being decoded are recognised by their generation and ignored. `GroupList` only requests icons for rows currently on screen.
 
-### Testing the GUI
+### Tests
 
-There are no GUI tests in `tests/`. To exercise the window without a display, set `QT_QPA_PLATFORM=offscreen` and point `LOCALAPPDATA` at a temp directory so the real hash cache is not touched. Text renders as boxes in offscreen screenshots (no fonts); layout and behaviour are still valid.
+- `tests/conftest.py` protects this computer in every test: temporary `LOCALAPPDATA`, and a failure on any real Recycle Bin or network use. UI tests also use `no_desktop`, which fails on an unexpected dialog, Explorer or opened file. Replace only what a test needs. The `real_models` fixture reads the models already downloaded.
+- `test_ui_widgets.py` and `test_ui_window.py` use real Qt widgets offscreen. `pytest-qt` fails a test when Qt code raises an error. Wait with `qtbot.waitUntil` / `waitSignal`, not sleeps.
+- `test_keeper.py`, `test_models.py`, `test_cli.py` and the UI tests do not need the AI packages; `test_ai.py` is skipped without them.
+- Coverage is a check, not the goal: test results users depend on, and write a failing test before fixing a bug. Do not add coverage exclusions or weaken a correct test.
+
+To exercise the window in a script without a display, set `QT_QPA_PLATFORM=offscreen` and point `LOCALAPPDATA` at a temp directory so the real hash cache is not touched. Text renders as boxes in offscreen screenshots (no fonts); layout and behaviour are still valid.
 
 ## Not yet built
 

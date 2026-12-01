@@ -30,17 +30,22 @@ def preprocess(image: Image.Image) -> np.ndarray:
 
 
 class Embedder:
-    """Holds one inference session; ONNX Runtime spreads each batch over all cores itself."""
+    """Holds one inference session; ONNX Runtime spreads each image over all cores itself."""
 
     def __init__(self) -> None:
         self._session: ort.InferenceSession | None = None
 
     def embed(self, images: Sequence[Image.Image]) -> np.ndarray:
-        """Return L2-normalised float32 embeddings, one row per image."""
+        """Return L2-normalised float32 embeddings, one row per image.
+
+        Images go through the model one at a time. It is dynamically quantised: it
+        rounds by the range of its whole input, so in a batch each image would
+        change the results of the others.
+        """
         if not images:
             return np.zeros((0, DIMENSIONS), dtype=np.float32)
         if self._session is None:
             self._session = ort.InferenceSession(str(models.path(models.CLIP)), providers=["CPUExecutionProvider"])
-        batch = np.stack([preprocess(image) for image in images])
-        (embeds,) = self._session.run(["image_embeds"], {"pixel_values": batch})
+        rows = [self._session.run(["image_embeds"], {"pixel_values": preprocess(image)[None]})[0] for image in images]
+        embeds = np.concatenate(rows)
         return embeds / np.linalg.norm(embeds, axis=1, keepdims=True).clip(1e-12)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from ..util import human_size, plural
 from . import ai
@@ -66,6 +67,8 @@ def _print_summary(result: ScanResult, groups: list[DuplicateGroup]) -> None:
 
 
 def main() -> None:
+    # Redirected output on Windows often cannot hold every file name; escape what does not fit.
+    sys.stdout.reconfigure(errors="backslashreplace")
     args = _parse_args()
     result = _scan(args)
     groups = build_groups(result.images, args.threshold, result.scene_pairs, args.scene_similarity)

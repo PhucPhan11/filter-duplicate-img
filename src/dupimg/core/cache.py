@@ -42,12 +42,38 @@ def default_cache_path() -> Path:
     return Path(base) / "dupimg" / "cache.db"
 
 
+def _open(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path)
+    try:
+        db.executescript(_SCHEMA)
+    except BaseException:
+        db.close()  # Windows cannot rename a file that is still open
+        raise
+    return db
+
+
+def _set_aside(path: Path) -> None:
+    """Rename a broken cache and its journal, which must not be applied to the new one."""
+    number = 1
+    while (aside := path.with_name(f"{path.name}.broken-{number}")).exists():
+        number += 1
+    path.rename(aside)
+    journal = path.with_name(f"{path.name}-journal")
+    if journal.exists():
+        journal.rename(aside.with_name(f"{aside.name}-journal"))
+
+
 class HashCache:
     def __init__(self, path: str | Path | None = None) -> None:
         path = Path(path) if path else default_cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(path)
-        self._db.executescript(_SCHEMA)
+        try:
+            self._db = _open(path)
+        except sqlite3.OperationalError:  # locked or not accessible, which says nothing about its contents
+            raise
+        except sqlite3.DatabaseError:  # not a database: every scan would fail until it is moved
+            _set_aside(path)
+            self._db = _open(path)
 
     def get(self, file: ImageFile) -> HashedImage | None:
         """Return the cached hashes, or None if the file is new or has changed."""

@@ -1,13 +1,25 @@
+import io
+import multiprocessing
+import os
+import shutil
+import sqlite3
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
-import io
-
+from conftest import make_picture
 from dupimg.core import actions, hashing, pipeline
-from dupimg.core.cache import HashCache
+from dupimg.core import cache as cache_module
+from dupimg.core import scanner as scanner_module
+from dupimg.core.cache import HashCache, default_cache_path
 from dupimg.core.grouping import build_groups
-from dupimg.core.hashing import HashedImage, hash_file, perceptual_hash
+from dupimg.core.hashing import HashedImage, hash_file, load_upright, perceptual_hash
 from dupimg.core.keeper import rank
 from dupimg.core.pipeline import ScanCancelled, run_scan
 from dupimg.core.scanner import ImageFile, scan
@@ -232,3 +244,365 @@ def test_remove_skips_files_changed_or_deleted_since_the_scan(library, trashed):
         "resized.png": "file changed since the scan",
         "recompressed.jpg": "file no longer exists",
     }
+
+
+def test_recycle_bin_errors_are_reported_and_other_files_still_go(library, monkeypatch):
+    sent = []
+
+    def flaky_bin(path: str) -> None:
+        if path == str(library["resized"]):
+            raise PermissionError("file is open in another program")
+        if path == str(library["jpeg"]):
+            raise OSError  # some platforms give no message
+        sent.append(path)
+
+    monkeypatch.setattr(actions, "send2trash", flaky_bin)
+    group = build_groups(run_scan([library["root"]]).images)[0]
+    result = actions.remove_from_groups([group], {library["resized"], library["jpeg"], library["rotated"]})
+    assert sent == [str(library["rotated"])] and result.trashed == [library["rotated"]]
+    assert dict(result.failed) == {library["resized"]: "file is open in another program", library["jpeg"]: "OSError"}
+
+
+def test_one_unsafe_group_does_not_block_the_others(library, trashed):
+    pictures = {name: library["root"] / name for name in ("second.png", "second_copy.png", "third.png", "third_copy.png")}
+    for seed, name in ((7, "second"), (8, "third")):
+        make_picture(seed).save(pictures[f"{name}.png"])
+        shutil.copy2(pictures[f"{name}.png"], pictures[f"{name}_copy.png"])
+    groups = build_groups(run_scan([library["root"]]).images)
+    assert len(groups) == 3
+    unsafe = {pictures["second.png"], pictures["second_copy.png"]}
+    result = actions.remove_from_groups(groups, unsafe | {pictures["third_copy.png"]})  # nothing marked in the last group
+    assert trashed == [str(pictures["third_copy.png"])] and result.trashed == [pictures["third_copy.png"]]
+    assert {path for path, _reason in result.failed} == unsafe
+
+
+def test_remove_refuses_when_the_only_kept_file_was_replaced_since_the_scan(library, trashed):
+    pair = [image for image in run_scan([library["root"]]).images if image.file.path.name in ("base.png", "copy.png")]
+    group = build_groups(pair)[0]
+    make_picture(99).save(library["base"])  # same name, another picture: copy.png is now the last copy
+    result = actions.remove_from_groups([group], {library["copy"]})
+    assert not trashed and not result.trashed
+    assert [path for path, _reason in result.failed] == [library["copy"]]
+
+
+@pytest.mark.parametrize("replaced", ["base", "copy"], ids=["kept file", "file to remove"])
+def test_remove_notices_a_replacement_of_exactly_the_same_size(library, trashed, replaced):
+    pair = [image for image in run_scan([library["root"]]).images if image.file.path.name in ("base.png", "copy.png")]
+    group = build_groups(pair)[0]
+    path = library[replaced]
+    before = path.stat()
+    path.write_bytes(bytes(before.st_size))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    result = actions.remove_from_groups([group], {library["copy"]})
+    assert not trashed and [failed for failed, _reason in result.failed] == [library["copy"]]
+
+
+def test_remove_goes_ahead_while_one_kept_file_is_unchanged(library, trashed):
+    group = build_groups(run_scan([library["root"]]).images)[0]
+    make_picture(99).save(library["base"])
+    result = actions.remove_from_groups([group], {library["resized"]})
+    assert result.trashed == [library["resized"]] and not result.failed
+
+
+# --- scanner edge cases ----------------------------------------------------
+
+
+def test_file_deleted_during_the_scan_is_reported_and_the_rest_are_found(library, monkeypatch):
+    real_walk = scanner_module.os.walk
+
+    def walk_with_ghost(folder, **kwargs):
+        for root, dirs, files in real_walk(folder, **kwargs):
+            yield root, dirs, ["deleted.png", *files]
+
+    monkeypatch.setattr(scanner_module.os, "walk", walk_with_ghost)
+    skipped = []
+    assert len(list(scan([library["root"]], skipped))) == 7
+    assert {path for path, _reason in skipped} == {library["root"] / "deleted.png", library["root"] / "sub" / "deleted.png"}
+    assert len(list(scan([library["root"]]))) == 7  # callers may ignore skipped files
+
+
+def test_missing_folder_is_ignored_when_the_caller_does_not_collect_skipped_files(tmp_path):
+    assert list(scan([tmp_path / "nope"])) == []
+
+
+# --- decoding --------------------------------------------------------------
+
+
+def fake_raw(thumb, flip: int = 0):
+    """Stand in for LibRaw opening a 6000 x 4000 sensor; `thumb` is a preview or the error it raises."""
+
+    class Raw:
+        sizes = SimpleNamespace(width=6000, height=4000, flip=flip)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def extract_thumb(self):
+            if isinstance(thumb, Exception):
+                raise thumb
+            return thumb
+
+        def postprocess(self, half_size):
+            return as_array(make_picture(1))
+
+    return lambda _source: Raw()
+
+
+def as_array(image: Image.Image):
+    return pytest.importorskip("numpy").asarray(image)
+
+
+def jpeg_bytes(image: Image.Image) -> bytes:
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("flip", [0, 3, 5, 6])
+def test_raw_reports_its_upright_sensor_size(tmp_path, monkeypatch, flip):
+    thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
+    monkeypatch.setattr(hashing.rawpy, "imread", fake_raw(thumb, flip))
+    assert perceptual_hash(tmp_path / "a.arw")[1:] == ((4000, 6000) if flip in (5, 6) else (6000, 4000))
+
+
+@pytest.mark.parametrize("preview", ["jpeg", "bitmap", "none", "unsupported"])
+def test_raw_matches_its_jpeg_whatever_kind_of_preview_it_has(library, monkeypatch, preview):
+    if preview == "jpeg":
+        thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
+    elif preview == "bitmap":
+        thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.BITMAP, data=as_array(make_picture(1)))
+    elif preview == "none":
+        thumb = hashing.rawpy.LibRawNoThumbnailError()
+    else:
+        thumb = hashing.rawpy.LibRawUnsupportedThumbnailError()
+    monkeypatch.setattr(hashing.rawpy, "imread", fake_raw(thumb))
+    phash, width, height = perceptual_hash(library["root"] / "a.arw")
+    assert (width, height) == (6000, 4000)
+    assert hamming(phash, perceptual_hash(library["jpeg"])[0]) <= 6
+
+
+def test_heic_photo_matches_the_same_picture_as_png(library):
+    pytest.importorskip("pillow_heif")
+    heic = library["root"] / "photo.heic"
+    make_picture(1).save(heic, format="HEIF", quality=90)
+    phash, width, height = perceptual_hash(heic)
+    assert (width, height) == (640, 480)
+    assert hamming(phash, perceptual_hash(library["base"])[0]) <= 6
+
+
+@pytest.mark.parametrize(
+    ("original", "modified", "expected"),
+    [
+        ("2024:05:06 07:08:09", "2025:01:01 00:00:00", datetime(2024, 5, 6, 7, 8, 9)),
+        (None, "2025:01:01 00:00:00", datetime(2025, 1, 1)),
+        ("2024:05:06 07:08:09\x00", None, datetime(2024, 5, 6, 7, 8, 9)),
+        ("0000:00:00 00:00:00", None, None),  # written by cameras whose clock was never set
+        (None, None, None),
+    ],
+)
+def test_capture_time_comes_from_exif_and_ignores_invalid_dates(tmp_path, original, modified, expected):
+    exif = Image.Exif()
+    if modified:
+        exif[0x0132] = modified
+    if original:
+        exif.get_ifd(0x8769)[0x9003] = original
+    make_picture(1).save(tmp_path / "a.jpg", exif=exif)
+    taken_at = load_upright(tmp_path / "a.jpg")[0].info["taken_at"]
+    assert taken_at == (expected.timestamp() if expected else None)
+
+
+# --- grouping edge cases ---------------------------------------------------
+
+
+def test_chained_matches_form_one_group_even_when_its_ends_differ_too_much():
+    images = [fake("a", phash=0), fake("b", phash=0b111), fake("c", phash=0b111111)]
+    groups = build_groups(images, threshold=3)
+    assert len(groups) == 1 and names(groups[0].images) == {"a", "b", "c"}
+    assert groups[0].max_distance == 6
+
+
+def test_threshold_zero_groups_different_files_that_look_the_same():
+    (group,) = build_groups([fake("a", phash=5, sha="x"), fake("b", phash=5, sha="y"), fake("c", phash=4)], threshold=0)
+    assert names(group.images) == {"a", "b"} and group.kind == "similar"
+
+
+@pytest.mark.parametrize("shas", [("x", None), (None, None), ("x", "x", "y")])
+def test_group_is_exact_only_when_every_file_has_the_same_known_content(shas):
+    (group,) = build_groups([fake(str(index), phash=1, sha=sha) for index, sha in enumerate(shas)])
+    assert group.kind == "similar"
+
+
+def test_very_large_group_reports_a_bounded_distance():
+    # All 256 eight-bit values chain together one bit at a time; the true widest gap is 8 bits.
+    (group,) = build_groups([fake(str(phash), phash=phash) for phash in range(256)], threshold=1)
+    assert len(group.images) == 256
+    assert 4 <= group.max_distance <= 8  # measured from one hash, so at least half the true gap
+
+
+def test_bktree_handles_no_values_and_repeated_values():
+    tree = BKTree()
+    assert tree.query(1, 64) == []
+    for value in (1, 1, 3, 1):
+        tree.add(value)
+    assert sorted(tree.query(1, 64)) == [1, 3]
+
+
+# --- cache edge cases ------------------------------------------------------
+
+
+@pytest.mark.parametrize("phash", [0, 1, 1 << 63, (1 << 64) - 1])
+def test_cache_keeps_every_bit_of_a_64_bit_hash(tmp_path, phash):
+    image = fake("a.jpg", phash=phash)
+    with HashCache(tmp_path / "cache.db") as cache:
+        cache.put(image)
+    with HashCache(tmp_path / "cache.db") as cache:
+        assert cache.get(image.file) == image
+
+
+@pytest.mark.parametrize("changed", [{"size": 1001}, {"mtime": 1}])
+def test_cache_ignores_a_file_whose_size_or_time_changed(tmp_path, changed):
+    with HashCache(tmp_path / "cache.db") as cache:
+        cache.put(fake("a.jpg"))
+        assert cache.get(fake("a.jpg").file)
+        assert cache.get(fake("a.jpg", **changed).file) is None
+
+
+def test_default_cache_is_under_localappdata_or_else_the_home_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    with HashCache():
+        assert (tmp_path / "local" / "dupimg" / "cache.db").is_file()
+    monkeypatch.delenv("LOCALAPPDATA")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert default_cache_path() == tmp_path / ".cache" / "dupimg" / "cache.db"
+
+
+def test_broken_cache_is_set_aside_and_replaced_by_a_working_one(tmp_path):
+    path = tmp_path / "cache.db"
+    # SQLite itself deletes a journal it could replay, but leaves one that starts with zeros.
+    journal_start = bytes(512)
+    for broken in (b"first broken file" * 100, b"second broken file" * 100):
+        path.write_bytes(broken)
+        (tmp_path / "cache.db-journal").write_bytes(journal_start + broken)
+        with HashCache(path) as cache:
+            cache.put(fake("a.jpg", phash=7))
+        with HashCache(path) as cache:
+            assert cache.get(fake("a.jpg").file).phash == 7
+    kept = {file.read_bytes() for file in tmp_path.iterdir() if file != path}
+    for broken in (b"first broken file" * 100, b"second broken file" * 100):
+        assert {broken, journal_start + broken} <= kept  # nothing is deleted or overwritten
+
+
+def test_broken_cache_without_a_journal_is_set_aside(tmp_path):
+    path = tmp_path / "cache.db"
+    path.write_bytes(b"broken" * 100)
+    with HashCache(path) as cache:
+        cache.put(fake("a.jpg", phash=7))
+        assert cache.get(fake("a.jpg").file).phash == 7
+    assert (tmp_path / "cache.db.broken-1").read_bytes() == b"broken" * 100
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_locked_cache_is_reported_and_left_in_place(tmp_path, monkeypatch):
+    path = tmp_path / "cache.db"
+    with HashCache(path) as cache:
+        cache.put(fake("a.jpg", phash=7))
+    monkeypatch.setattr(cache_module.sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+    other_program = sqlite3.connect(path)
+    other_program.execute("BEGIN EXCLUSIVE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        HashCache(path)
+    other_program.close()
+    assert [file.name for file in tmp_path.iterdir()] == ["cache.db"]
+    with HashCache(path) as cache:
+        assert cache.get(fake("a.jpg").file).phash == 7
+
+
+# --- pipeline edge cases ---------------------------------------------------
+
+
+def saved_hashes(path: Path) -> int:
+    """Rows another program can see, so only committed work counts."""
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    finally:
+        db.close()
+
+
+def test_cancelled_scan_keeps_the_hashes_it_finished(library, tmp_path):
+    library["broken"].unlink()
+    hashed = []  # the first hash is saved at once, so stop after the second
+    with HashCache(tmp_path / "cache.db") as cache:
+        with pytest.raises(ScanCancelled):
+            run_scan(
+                [library["root"]],
+                cache,
+                progress=lambda phase, done, _total: phase == "hashing" and done and hashed.append(done),
+                cancel=lambda: len(hashed) == 2,
+            )
+        assert hashed == [1, 2] and saved_hashes(tmp_path / "cache.db") == 2
+
+
+def test_long_scan_saves_its_work_along_the_way(library, tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "_COMMIT_EVERY", 2)
+    saved = []
+    with HashCache(tmp_path / "cache.db") as cache:
+        run_scan([library["root"]], cache, progress=lambda *_: saved.append(saved_hashes(tmp_path / "cache.db")))
+    assert 0 < saved[-2] < 6  # some hashes were already safe before the last file
+
+
+def test_folder_with_many_files_reports_progress_while_scanning(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "_INLINE_LIMIT", 1000)
+    for index in range(201):
+        (tmp_path / f"{index}.jpg").write_bytes(b"broken")
+    events = []
+    result = run_scan([tmp_path], progress=lambda *event: events.append(event))
+    assert events[0] == ("scanning", 200, 0) and events[-1] == ("hashing", 201, 201)
+    assert len(result.skipped) == 201 and not result.images
+
+
+def test_worker_pool_reports_unreadable_files(library, monkeypatch):
+    monkeypatch.setattr(pipeline, "_INLINE_LIMIT", 0)
+    result = run_scan([library["root"]], workers=1)
+    assert [path for path, _reason in result.skipped] == [library["broken"]]
+    assert len(result.images) == 6
+
+
+def test_cancelling_the_worker_pool_keeps_finished_hashes_and_stops_its_processes(library, tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "_INLINE_LIMIT", 0)
+    library["broken"].unlink()
+    hashed = []
+    with HashCache(tmp_path / "cache.db") as cache:
+        with pytest.raises(ScanCancelled):
+            run_scan(
+                [library["root"]],
+                cache,
+                progress=lambda phase, done, _total: phase == "hashing" and done and hashed.append(done),
+                cancel=lambda: len(hashed) == 2,
+                workers=1,
+            )
+        assert hashed == [1, 2] and saved_hashes(tmp_path / "cache.db") == 2
+    assert multiprocessing.active_children() == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows limits a pool to 61 processes")
+@pytest.mark.parametrize(
+    ("cpus", "workers", "expected"), [(128, None, 61), (4, 100, 61), (8, None, 7), (8, 2, 2), (1, None, 1), (None, None, 1)]
+)
+def test_worker_count_fits_the_computer_and_the_windows_limit(library, monkeypatch, cpus, workers, expected):
+    asked = []
+
+    class Pool(ProcessPoolExecutor):
+        def __init__(self, max_workers):
+            asked.append(max_workers)
+            # Start one process, but let Windows' own limit reject a number that is too high.
+            super().__init__(max_workers=max_workers if max_workers > 61 else 1)
+
+    monkeypatch.setattr(pipeline, "_INLINE_LIMIT", 0)
+    monkeypatch.setattr(pipeline, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(pipeline.os, "cpu_count", lambda: cpus)
+    assert len(run_scan([library["root"] / "sub"], workers=workers).images) == 2
+    assert asked == [expected]

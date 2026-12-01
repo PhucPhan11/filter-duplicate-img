@@ -44,12 +44,12 @@ class GroupList(QListWidget):
 
     def _load_visible(self) -> None:
         """Request icons only for the rows on screen."""
-        if not self._groups:
+        if not self.count():
             return
         first = max(self.indexAt(QPoint(4, 4)).row(), 0)
         last = self.indexAt(QPoint(4, self.viewport().height() - 4)).row()
         if last < 0:
-            last = len(self._groups) - 1
+            last = self.count() - 1  # a resize while the list is being filled comes before its last rows exist
         for row in range(first, last + 1):
             if self.item(row).icon().isNull():
                 self._set_icon(row)

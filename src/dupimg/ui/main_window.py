@@ -117,7 +117,6 @@ class MainWindow(QMainWindow):
         self._start_scan(folders, analyze)
 
     def _start_scan(self, folders: list[str], analyze: bool) -> None:
-        self._set_scanning(True)
         worker = ScanWorker(folders, analyze, self)
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_scan_done)
@@ -125,6 +124,7 @@ class MainWindow(QMainWindow):
         worker.failed.connect(lambda message: dialogs.show_scan_error(self, message))
         worker.finished.connect(self._on_worker_finished)
         self._worker = worker
+        self._set_scanning(True)  # after setting the worker, which is what blocks removal
         worker.start()
 
     def _set_scanning(self, scanning: bool) -> None:
@@ -141,6 +141,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Found {done} images…")
 
     def _on_scan_done(self, result: ScanResult) -> None:
+        self._loader.clear()  # files may have changed since the last scan
         self._session.load(result)  # keeps the old groups, so _regroup can find the selected one
         self._skipped = result.skipped
         self._summary.show_skipped_count(len(result.skipped))

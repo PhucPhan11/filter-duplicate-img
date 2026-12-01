@@ -23,13 +23,13 @@ def load_thumbnail(path: str, size: int) -> QImage:
 
 
 class _Signals(QObject):
-    decoded = Signal(str, int, QImage)
+    decoded = Signal(str, int, QImage, int)  # path, size, image, generation
 
 
 class _Task(QRunnable):
-    def __init__(self, path: str, size: int, signals: _Signals) -> None:
+    def __init__(self, path: str, size: int, generation: int, signals: _Signals) -> None:
         super().__init__()
-        self._path, self._size, self._signals = path, size, signals
+        self._path, self._size, self._generation, self._signals = path, size, generation, signals
 
     def run(self) -> None:
         try:
@@ -37,7 +37,7 @@ class _Task(QRunnable):
         except Exception:
             image = QImage()
         try:
-            self._signals.decoded.emit(self._path, self._size, image)
+            self._signals.decoded.emit(self._path, self._size, image, self._generation)
         except RuntimeError:  # the loader was destroyed while we were decoding
             pass
 
@@ -54,6 +54,7 @@ class ThumbnailLoader(QObject):
         self._signals.decoded.connect(self._on_decoded)
         self._cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._pending: set[tuple[str, int]] = set()
+        self._generation = 0  # goes up with every clear, so older results can be recognised
 
     def get(self, path: Path | str, size: int) -> QPixmap | None:
         """Return the thumbnail (a null pixmap if it cannot be decoded), or None while loading."""
@@ -64,7 +65,7 @@ class ThumbnailLoader(QObject):
             return pixmap
         if key not in self._pending:
             self._pending.add(key)
-            self._pool.start(_Task(key[0], size, self._signals))
+            self._pool.start(_Task(key[0], size, self._generation, self._signals))
         return None
 
     def forget(self, paths) -> None:
@@ -72,11 +73,19 @@ class ThumbnailLoader(QObject):
         for key in [key for key in self._cache if key[0] in gone]:
             del self._cache[key]
 
+    def clear(self) -> None:
+        """Drop every thumbnail, including those still being decoded."""
+        self._generation += 1
+        self._cache.clear()
+        self._pending.clear()
+
     def shutdown(self) -> None:
         self._pool.clear()
         self._pool.waitForDone()
 
-    def _on_decoded(self, path: str, size: int, image: QImage) -> None:
+    def _on_decoded(self, path: str, size: int, image: QImage, generation: int) -> None:
+        if generation != self._generation:
+            return
         key = (path, size)
         self._pending.discard(key)
         self._cache[key] = QPixmap.fromImage(image)

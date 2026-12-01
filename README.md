@@ -47,6 +47,7 @@ uv run python -m dupimg.core "C:\path\to\photos" --ai --scene-similarity 0.92
 
 ```bash
 uv run pytest
+uv run --extra ai pytest --cov    # with coverage, which must be above 95% (needs the AI packages)
 ```
 
 ## Layout

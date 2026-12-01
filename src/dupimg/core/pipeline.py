@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 # Below this many files, hashing in-process beats starting a worker pool.
 _INLINE_LIMIT = 32
 _COMMIT_EVERY = 500
+# Windows cannot wait on more worker processes than this; ProcessPoolExecutor refuses to try.
+_WINDOWS_MAX_WORKERS = 61
 
 Progress = Callable[[str, int, int], None]  # phase, done, total (0 = unknown)
 CheckCancel = Callable[[], None]  # raises ScanCancelled once the scan is cancelled
@@ -147,6 +150,8 @@ def _hash_inline(jobs: list[HashJob], record: Record, check_cancel: CheckCancel)
 
 def _hash_in_pool(jobs: list[HashJob], record: Record, check_cancel: CheckCancel, workers: int | None) -> None:
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
+    if sys.platform == "win32":
+        workers = min(workers, _WINDOWS_MAX_WORKERS)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(hash_file, str(file.path), need_sha): file for file, need_sha in jobs}
         try:

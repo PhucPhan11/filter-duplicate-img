@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +20,7 @@ from .quality import FaceFinder, aesthetic, exposure, grey, sharpness
 ANALYSIS_SIZE = (1024, 1024)
 _BATCH = 16
 _DECODE_THREADS = 4
+_BATCHES_AHEAD = 1  # decoded photos are large, so only a few may wait for the models
 
 Progress = Callable[[int, int], None]  # done, total
 
@@ -37,14 +39,13 @@ def _decode(image: HashedImage) -> tuple[Image.Image | None, float]:
 def _batches(images: Sequence[HashedImage]) -> Iterator[list[tuple[HashedImage, Image.Image | None, float]]]:
     # Pillow releases the GIL while decoding, so threads overlap decoding with inference.
     with ThreadPoolExecutor(_DECODE_THREADS) as pool:
-        batch = []
-        for image, (decoded, taken_at) in zip(images, pool.map(_decode, images)):
-            batch.append((image, decoded, taken_at))
-            if len(batch) == _BATCH:
-                yield batch
-                batch = []
-        if batch:
-            yield batch
+        waiting = deque()
+        for start in range(0, len(images), _BATCH):
+            waiting.append([(image, pool.submit(_decode, image)) for image in images[start : start + _BATCH]])
+            if len(waiting) > _BATCHES_AHEAD:
+                yield [(image, *decoding.result()) for image, decoding in waiting.popleft()]
+        while waiting:
+            yield [(image, *decoding.result()) for image, decoding in waiting.popleft()]
 
 
 def _analyze_one(
