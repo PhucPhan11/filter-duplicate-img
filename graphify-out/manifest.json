@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796223552.3153436,
-    "seen": 1796223631.5583773,
-    "ast_hash": "c79482c5bca70eb5cf42c6031497426d",
+    "mtime": 1796225748.247293,
+    "seen": 1796225758.4539073,
+    "ast_hash": "ee2a68d74a7ec28cf3e6197d99bbef8c",
     "semantic_hash": ""
   },
   "README.md": {
@@ -168,9 +168,9 @@
     "semantic_hash": ""
   },
   "tests/test_watermark.py": {
-    "mtime": 1796223538.259478,
-    "seen": 1796223631.5583746,
-    "ast_hash": "691b88f2dbdd4a9f05902a85fb6b61ab",
+    "mtime": 1796225622.1159263,
+    "seen": 1796225758.4539044,
+    "ast_hash": "6369fa4bce86555edf69cbf42aa02c20",
     "semantic_hash": ""
   },
   "src/dupimg/core/dedupe/__init__.py": {
@@ -258,9 +258,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/core/watermark/export.py": {
-    "mtime": 1796219666.239428,
-    "seen": 1796223631.5582778,
-    "ast_hash": "376cd14ba670f508317544c63d0828ad",
+    "mtime": 1796225501.522377,
+    "seen": 1796225758.4538,
+    "ast_hash": "2648e34a91f20865684ca7f14b2ec49a",
     "semantic_hash": ""
   },
   "src/dupimg/core/watermark/naming.py": {
@@ -270,9 +270,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/core/watermark/render.py": {
-    "mtime": 1796219666.2404253,
-    "seen": 1796223631.558283,
-    "ast_hash": "d371f40ae8fdda32e67dda86d482c969",
+    "mtime": 1796225440.9959755,
+    "seen": 1796225758.4538062,
+    "ast_hash": "74a46034c55ec806106cf2b4327b4907",
     "semantic_hash": ""
   },
   "src/dupimg/core/watermark/settings.py": {

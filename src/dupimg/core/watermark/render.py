@@ -12,6 +12,9 @@ from .settings import ANCHORS, WatermarkSettings
 
 # Modes kept as they are; anything else is saved as RGB, or RGBA if it has transparency.
 _KEPT_MODES = {"RGB", "RGBA", "CMYK", "L", "LA"}
+# Kept modes whose round trip through RGBA leaves unmarked pixels exactly as they were,
+# so only the boxes under the marks need converting.
+_REGION_MODES = frozenset({"RGB", "RGBA", "L", "LA", "CMYK"})
 
 
 @lru_cache(maxsize=16)
@@ -62,18 +65,60 @@ def _faded(layer: Image.Image, opacity: float) -> Image.Image:
     return layer
 
 
-def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image.Image | None = None) -> Image.Image:
-    """Return a copy of `image` with the ticked marks, each at its own anchor, margin and opacity.
+class Watermarker:
+    """Draws one set of marks on many photos. The marks are sized once per shorter side,
+    so a batch of same-size photos resizes the logo once."""
 
-    Marks that share an anchor are stacked, logo above text, using the first one's margin.
-    Sizes are relative to the photo, so the marks look the same on small and large photos.
-    """
-    marks = _marks(image.size, settings, logo)
-    if not marks:
-        return image.copy()
-    width, height = image.size
+    def __init__(self, settings: WatermarkSettings, logo: Image.Image | None = None) -> None:
+        self.settings = settings
+        self.logo = logo
+        self._marks: dict[int, list[_Mark]] = {}
+
+    def marks(self, size: tuple[int, int]) -> list[_Mark]:
+        short = min(size)
+        if short not in self._marks:
+            self._marks[short] = _marks(size, self.settings, self.logo)
+        return self._marks[short]
+
+    def apply(self, image: Image.Image) -> Image.Image:
+        """Return a copy of `image` with the ticked marks, each at its own anchor, margin and opacity.
+
+        Marks that share an anchor are stacked, logo above text, using the first one's margin.
+        Sizes are relative to the photo, so the marks look the same on small and large photos.
+        """
+        marks = self.marks(image.size)
+        if not marks:
+            return image.copy()
+        placed = list(_layout(image.size, marks))
+        if image.mode in _REGION_MODES:
+            # Blend only the boxes under the marks: converting a whole 24 MP photo is slow.
+            result = image.copy()
+            for layer, x, y in placed:
+                box = _clip(result.size, layer, x, y)
+                if box is None:
+                    continue
+                region = result.crop(box).convert("RGBA")
+                _composite(region, layer, x - box[0], y - box[1])
+                result.paste(region if image.mode == "RGBA" else region.convert(image.mode), box[:2])
+            return result
+        result = image.convert("RGBA")
+        for layer, x, y in placed:
+            _composite(result, layer, x, y)
+        if image.mode in _KEPT_MODES:
+            return result if image.mode == "RGBA" else result.convert(image.mode)
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        return result if has_alpha else result.convert("RGB")
+
+
+def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image.Image | None = None) -> Image.Image:
+    """`Watermarker.apply` for a single photo."""
+    return Watermarker(settings, logo).apply(image)
+
+
+def _layout(size: tuple[int, int], marks: list[_Mark]):
+    """(layer, x, y) for each mark, in drawing order."""
+    width, height = size
     gap = round(0.01 * min(width, height))
-    result = image.convert("RGBA")
     groups: dict[str, list[_Mark]] = {}
     for mark in marks:
         groups.setdefault(mark.anchor if mark.anchor in ANCHORS else "bottom-right", []).append(mark)
@@ -84,14 +129,15 @@ def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image
         x0 = _place(horizontal, width, block_w, group[0].margin, ("left", "center"))
         y = _place(vertical, height, block_h, group[0].margin, ("top", "middle"))
         for mark in group:
-            x = x0 + _place(horizontal, block_w, mark.layer.width, 0, ("left", "center"))
-            _composite(result, mark.layer, x, y)
+            yield mark.layer, x0 + _place(horizontal, block_w, mark.layer.width, 0, ("left", "center")), y
             y += mark.layer.height + gap
 
-    if image.mode in _KEPT_MODES:
-        return result if image.mode == "RGBA" else result.convert(image.mode)
-    has_alpha = "A" in image.getbands() or "transparency" in image.info
-    return result if has_alpha else result.convert("RGB")
+
+def _clip(size: tuple[int, int], layer: Image.Image, x: int, y: int) -> tuple[int, int, int, int] | None:
+    """The part of the photo that `layer` at (x, y) covers, or None if it is all outside."""
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(size[0], x + layer.width), min(size[1], y + layer.height)
+    return (left, top, right, bottom) if right > left and bottom > top else None
 
 
 def _composite(base: Image.Image, layer: Image.Image, x: int, y: int) -> None:

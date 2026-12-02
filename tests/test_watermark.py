@@ -12,7 +12,8 @@ from dupimg.core.watermark import render
 from dupimg.core.watermark import settings as wm_settings
 from dupimg.core.imaging.decode import UnsupportedForExport, load_full
 from dupimg.core.imaging.scanner import ImageFile
-from dupimg.core.watermark.export import collect_images, export_watermarked
+from dupimg.core.watermark import export
+from dupimg.core.watermark.export import ExportResult, collect_images, export_watermarked
 from dupimg.core.watermark.naming import render_name, template_problem
 from dupimg.core.watermark.render import apply_watermark
 from dupimg.core.watermark.settings import ANCHORS, WatermarkSettings
@@ -137,6 +138,53 @@ def test_text_is_drawn_under_the_logo_by_default():
     green, logo = green_box(out), red_box(out)
     assert green[1] > logo[3]  # text below the logo
     assert abs(green[2] - logo[2]) <= 2  # both aligned right (text edges are anti-aliased)
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L", "LA", "CMYK", "P"])
+@pytest.mark.parametrize(
+    ("logo_anchor", "text_anchor", "logo_margin"),
+    [
+        ("bottom-right", "bottom-right", 0.02),
+        ("top-left", "middle-center", 0.0),
+        ("bottom-left", "top-right", -0.1),  # partly off the photo
+        ("top-left", "bottom-right", -0.5),  # the logo is wholly off the photo
+    ],
+)
+def test_blending_only_under_the_marks_matches_blending_the_whole_photo(
+    monkeypatch, mode, logo_anchor, text_anchor, logo_margin
+):
+    photo = make_picture(9, (300, 200)).convert(mode)
+    logo = make_picture(10, (80, 50)).convert("RGBA")
+    logo.putalpha(Image.linear_gradient("L").resize(logo.size))
+    settings = both(
+        logo_anchor=logo_anchor, text_anchor=text_anchor, logo_margin=logo_margin, logo_scale=0.4, logo_opacity=0.7
+    )
+    fast = apply_watermark(photo, settings, logo)
+    monkeypatch.setattr(render, "_REGION_MODES", frozenset())  # force the whole-photo blend
+    whole = apply_watermark(photo, settings, logo)
+    assert (fast.mode, fast.size) == (whole.mode, whole.size)
+    assert fast.tobytes() == whole.tobytes()
+    assert photo.tobytes() == make_picture(9, (300, 200)).convert(mode).tobytes()  # the source is untouched
+
+
+def test_the_watermarker_resizes_the_logo_once_per_photo_size(monkeypatch):
+    logo = solid_logo((400, 200))
+    calls = []
+    real_resize = Image.Image.resize
+
+    def counting_resize(self, *args, **kwargs):
+        if self.size == logo.size and self.mode == "RGBA":  # Pillow resizes a premultiplied "RGBa" copy inside
+            calls.append(args[0])
+        return real_resize(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", counting_resize)
+    marker = render.Watermarker(WatermarkSettings(use_logo=True, logo_path="l.png", use_text=False), logo)
+    for _ in range(5):
+        assert red_box(marker.apply(Image.new("RGB", (1000, 500), "black"))) is not None
+    assert len(calls) == 1
+    marker.apply(Image.new("RGB", (500, 1000), "black"))
+    marker.apply(Image.new("RGB", (600, 600), "black"))
+    assert len(calls) == 2  # the same shorter side needs the same logo size
 
 
 def test_nothing_to_draw_leaves_the_photo_as_it_was():
@@ -298,6 +346,68 @@ def test_export_reports_progress_and_can_be_cancelled(library, tmp_path):
     seen.clear()
     export_watermarked(images, tmp_path / "out2", WatermarkSettings(text="x"), lambda d, t: seen.append((d, t)))
     assert seen[-1] == (3, 3)
+
+
+def pool_batch(library, tmp_path):
+    """Files covering every outcome: same names, a changed file, an unreadable file, a logo."""
+    changed = scanned(library["other"])
+    os.utime(library["other"], ns=(0, changed.mtime_ns + 10**9))
+    logo_path = tmp_path / "logo.png"
+    solid_logo((60, 30)).save(logo_path)
+    files = [scanned(library[k]) for k in ("base", "jpeg", "rotated")] + [changed, scanned(library["broken"])]
+    files += [scanned(library["copy"]), scanned(library["base"])]
+    settings = both(logo_path=str(logo_path), name_template="{name}_{n}", sequence_start=8)
+    return files, settings
+
+
+def exported(result: ExportResult, out_dir: Path):
+    return (
+        [(src, dst.name) for src, dst in result.written],
+        result.failed,
+        result.cancelled,
+        {p.name: p.read_bytes() for p in out_dir.iterdir()},
+    )
+
+
+def test_the_process_pool_gives_the_same_results_as_exporting_in_process(library, tmp_path, monkeypatch):
+    files, settings = pool_batch(library, tmp_path)
+    inline_seen, pool_seen = [], []
+    inline = export_watermarked(files, tmp_path / "inline", settings, lambda d, t: inline_seen.append((d, t)))
+    monkeypatch.setattr(export, "_INLINE_LIMIT", 0)
+    monkeypatch.setattr(export, "_WORKERS", 2)
+    pooled = export_watermarked(files, tmp_path / "pool", settings, lambda d, t: pool_seen.append((d, t)))
+
+    assert exported(pooled, tmp_path / "pool") == exported(inline, tmp_path / "inline")
+    assert pool_seen == inline_seen == [(i, 7) for i in range(8)]
+    names = [dst.name for _src, dst in pooled.written]
+    assert names == ["base_008.png", "recompressed_009.jpg", "rotated_010.jpg", "copy_013.png", "base_014.png"]
+    reasons = dict(pooled.failed)
+    assert reasons[library["other"]] == "file changed since the scan"
+    assert library["broken"] in reasons
+    with Image.open(tmp_path / "pool" / "rotated_010.jpg") as img:
+        assert red_box(img) is not None and img.getexif().get(0x0112, 1) == 1
+
+
+def test_cancelling_the_process_pool_stops_and_leaves_no_partial_file(library, tmp_path, monkeypatch):
+    files, settings = pool_batch(library, tmp_path)
+    monkeypatch.setattr(export, "_INLINE_LIMIT", 0)
+    monkeypatch.setattr(export, "_WORKERS", 2)
+    seen = []
+    result = export_watermarked(
+        files, tmp_path / "out", settings, lambda d, t: seen.append((d, t)), lambda: len(seen) >= 2
+    )
+    assert result.cancelled
+    assert seen == [(0, 7), (1, 7)]
+    assert [dst.name for _src, dst in result.written] == ["base_008.png", "recompressed_009.jpg"]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["base_008.png", "recompressed_009.jpg"]
+
+
+def test_the_process_pool_reports_a_logo_it_cannot_read_before_writing(library, tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "_INLINE_LIMIT", 0)
+    settings = WatermarkSettings(use_logo=True, logo_path=str(tmp_path / "missing.png"), use_text=False)
+    with pytest.raises(OSError):
+        export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+    assert list((tmp_path / "out").iterdir()) == []
 
 
 def test_export_uses_the_logo_file(library, tmp_path):
