@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS files (
     sha256   TEXT,
     phash    TEXT NOT NULL,
     width    INTEGER NOT NULL,
-    height   INTEGER NOT NULL
+    height   INTEGER NOT NULL,
+    taken_at REAL,
+    thumb    BLOB
 );
 CREATE TABLE IF NOT EXISTS analysis (
     path          TEXT PRIMARY KEY,
@@ -35,6 +37,8 @@ CREATE TABLE IF NOT EXISTS analysis (
     taken_at      REAL NOT NULL
 );
 """
+# Columns added to `files` after its first release, added in place to older caches.
+_NEW_FILE_COLUMNS = {"taken_at": "REAL", "thumb": "BLOB"}
 
 
 def default_cache_path() -> Path:
@@ -46,6 +50,11 @@ def _open(path: Path) -> sqlite3.Connection:
     db = sqlite3.connect(path)
     try:
         db.executescript(_SCHEMA)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(files)")}
+        for name, kind in _NEW_FILE_COLUMNS.items():
+            if name not in columns:
+                db.execute(f"ALTER TABLE files ADD COLUMN {name} {kind}")
+        db.commit()
     except BaseException:
         db.close()  # Windows cannot rename a file that is still open
         raise
@@ -78,17 +87,18 @@ class HashCache:
     def get(self, file: ImageFile) -> HashedImage | None:
         """Return the cached hashes, or None if the file is new or has changed."""
         row = self._db.execute(
-            "SELECT size, mtime_ns, sha256, phash, width, height FROM files WHERE path = ?",
+            "SELECT size, mtime_ns, sha256, phash, width, height, taken_at, thumb FROM files WHERE path = ?",
             (str(file.path),),
         ).fetchone()
         if row is None or row[0] != file.size or row[1] != file.mtime_ns:
             return None
         # phash is stored as hex text: SQLite integers are signed 64-bit.
-        return HashedImage(file, row[2], int(row[3], 16), row[4], row[5])
+        return HashedImage(file, row[2], int(row[3], 16), row[4], row[5], taken_at=row[6], thumb=row[7])
 
     def put(self, image: HashedImage) -> None:
         self._db.execute(
-            "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO files (path, size, mtime_ns, sha256, phash, width, height, taken_at, thumb)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(image.file.path),
                 image.file.size,
@@ -97,6 +107,8 @@ class HashCache:
                 f"{image.phash:016x}",
                 image.width,
                 image.height,
+                image.taken_at,
+                image.thumb,
             ),
         )
 

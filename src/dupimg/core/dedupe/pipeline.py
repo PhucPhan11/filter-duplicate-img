@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .bursts import burst_pairs
 from .cache import HashCache
 from .grouping import ScenePair
 from ..imaging.hashing import HashedImage, HashResult, hash_file
@@ -40,6 +41,7 @@ class ScanResult:
     images: list[HashedImage] = field(default_factory=list)
     skipped: Skipped = field(default_factory=list)
     scene_pairs: list[ScenePair] = field(default_factory=list)  # only after an AI pass
+    burst_pairs: list[ScenePair] = field(default_factory=list)
 
 
 def run_scan(
@@ -52,8 +54,9 @@ def run_scan(
 ) -> ScanResult:
     """Find and hash all images under `folders`. Raises ScanCancelled if `cancel()` turns true.
 
-    With `analyze`, also runs the AI pass (needs the `ai` extra), downloading the
-    models first if they are missing, and finds same-scene pairs.
+    Then finds burst shots (`bursts.burst_pairs`). With `analyze`, also runs the AI
+    pass (needs the `ai` extra), downloading the models first if they are missing,
+    and finds same-scene pairs.
     """
 
     def report(phase: str, done: int, total: int) -> None:
@@ -78,6 +81,11 @@ def run_scan(
         if cache:
             cache.commit()
 
+    def burst_progress(done: int, total: int) -> None:
+        check_cancel()
+        report("matching bursts", done, total)
+
+    result.burst_pairs = burst_pairs(result.images, progress=burst_progress)
     if analyze:
         _analyze(result, cache, report, check_cancel)
     return result
@@ -107,7 +115,8 @@ def _split_cached(files: list[ImageFile], cache: HashCache | None) -> tuple[list
     for file in files:
         need_sha = size_counts[file.size] > 1
         cached = cache.get(file) if cache else None
-        if cached and (cached.sha256 or not need_sha):
+        # Entries from before thumbnails were kept are hashed again, once.
+        if cached and cached.thumb and (cached.sha256 or not need_sha):
             images.append(cached)
         else:
             jobs.append((file, need_sha))
@@ -126,11 +135,11 @@ class _HashRecorder:
         self._report("hashing", self._done, total)
 
     def record(self, file: ImageFile, hashed: HashResult) -> None:
-        _path, sha, phash, width, height, error = hashed
+        _path, sha, phash, width, height, taken_at, thumb, error = hashed
         if error:
             self._result.skipped.append((file.path, error))
         else:
-            self._add(HashedImage(file, sha, phash, width, height))
+            self._add(HashedImage(file, sha, phash, width, height, taken_at=taken_at, thumb=thumb))
         self._done += 1
         self._report("hashing", self._done, self._total)
 

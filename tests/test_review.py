@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from dupimg.core.ai import analysis as analysis_module
 from dupimg.core.ai.analysis import Analysis
 from dupimg.core.imaging.hashing import HashedImage
 from dupimg.core.dedupe.pipeline import ScanResult
@@ -119,3 +120,76 @@ def test_kept_is_every_image_not_marked_including_ungrouped_ones(session):
     assert {image.file.path for image in session.kept()} == {A, C, lone}
     session.keep_all(group_of(session, A))
     assert {image.file.path for image in session.kept()} == {A, B, C, lone}
+
+
+# --- blurry photos -----------------------------------------------------------
+
+
+def shot(name: str, sharpness: float, at: float, phash: int) -> HashedImage:
+    return fake(Path(name), 100, phash, Analysis(b"", sharpness, 0.0, 0.0, 5.0, 0, 0.0, at))
+
+
+def blur_ratios(*shots: tuple[float, float]) -> list[float]:
+    return analysis_module.blur_ratios([Analysis(b"", sharpness, 0.0, 0.0, 5.0, 0, 0.0, at) for sharpness, at in shots])
+
+
+def test_sharpness_is_compared_with_photos_taken_around_the_same_time():
+    # A dark room (sharpness about 40) for a minute, then a bright hall (about 400) an hour later.
+    dark = [(40.0, at) for at in range(0, 60, 10)]
+    bright = [(400.0, 3600.0 + at) for at in range(0, 60, 10)]
+    ratios = blur_ratios(*dark, (10.0, 30.0), *bright, (100.0, 3630.0))
+    assert ratios[: len(dark)] == [1.0] * len(dark)
+    assert ratios[len(dark)] == 0.25  # a quarter as sharp as the dark room
+    assert ratios[-1] == 0.25  # a quarter as sharp as the hall, though sharper than the dark room
+
+
+def test_photos_with_few_neighbours_are_compared_with_the_whole_folder():
+    ratios = blur_ratios((100.0, 0.0), (100.0, 1000.0), (100.0, 2000.0), (25.0, 3000.0))
+    assert ratios == [1.0, 1.0, 1.0, 0.25]
+    assert blur_ratios((0.0, 0.0), (0.0, 1.0)) == [1.0, 1.0]  # nothing to compare with
+    assert blur_ratios() == []
+
+
+def blurry_session(*images: HashedImage, use_ai: bool = True) -> ReviewSession:
+    session = ReviewSession()
+    session.load(ScanResult(list(images)))
+    regroup(session, threshold=0, use_ai=use_ai)  # only identical pHashes group
+    return session
+
+
+SHARP = [shot(f"{index}.jpg", 100.0, index, 1 << index) for index in range(6)]
+SOFT = shot("soft.jpg", 20.0, 3, 0xFFFF_0000)
+
+
+def test_much_softer_photos_in_no_group_are_listed_unmarked_softest_first():
+    softer = shot("softer.jpg", 10.0, 4, 0xF0F0_0000_0000)
+    session = blurry_session(*SHARP, SOFT, softer)
+    assert session.blurry.kind == "blurry" and session.groups == []
+    assert [image.file.path.name for image in session.blurry.images] == ["softer.jpg", "soft.jpg"]
+    assert session.blurry.ratios == (0.1, 0.2)
+    assert session.marked == set() and session.listed == [session.blurry]
+
+
+def test_no_blurry_list_without_ai_or_without_soft_photos():
+    assert blurry_session(*SHARP, SOFT, use_ai=False).blurry is None
+    assert blurry_session(*SHARP).blurry is None
+
+
+def test_photos_in_a_duplicate_group_are_left_to_the_group():
+    copy = shot("copy.jpg", 20.0, 3, SOFT.phash)
+    session = blurry_session(*SHARP, SOFT, copy)
+    assert session.blurry is None and len(session.groups) == 1
+    assert session.listed == session.groups
+
+
+def test_every_blurry_photo_can_be_marked_and_the_choice_survives_regrouping():
+    softer = shot("softer.jpg", 10.0, 4, 0xF0F0_0000_0000)
+    session = blurry_session(*SHARP, SOFT, softer)
+    blurry = session.blurry
+    assert session.set_removed(blurry, SOFT.file.path, True)
+    assert session.set_removed(blurry, softer.file.path, True)  # no copy needs keeping
+    assert session.removal_size == 200
+    regroup(session, threshold=0, use_ai=True)
+    assert session.marked == {SOFT.file.path, softer.file.path}
+    regroup(session, threshold=0, use_ai=False)  # not listed any more, so not marked either
+    assert session.marked == set()

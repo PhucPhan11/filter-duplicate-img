@@ -38,10 +38,12 @@ class SummaryBar(QWidget):
 
     def show_totals(self, session: ReviewSession, can_remove: bool) -> None:
         count = len(session.marked)
-        if session.groups:
-            groups = plural(len(session.groups), "group")
+        if session.listed:
+            found = plural(len(session.groups), "group")
+            if session.blurry:
+                found += f" · {plural(len(session.blurry.images), 'blurry photo')}"
             files = plural(count, "file")
-            self._totals.setText(f"{groups} · {files} marked for removal ({human_size(session.removal_size)})")
+            self._totals.setText(f"{found} · {files} marked for removal ({human_size(session.removal_size)})")
         else:
             self._totals.setText("No duplicate groups." if session.images else "")
         self._trash_button.setEnabled(count > 0 and can_remove)

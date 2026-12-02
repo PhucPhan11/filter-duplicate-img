@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from send2trash import send2trash
 
+from ..imaging.hashing import HashedImage
 from ..imaging.scanner import file_problem
 from .grouping import DuplicateGroup
 
@@ -35,15 +36,30 @@ def remove_from_groups(groups: Iterable[DuplicateGroup], remove: Collection[Path
             reason = "no file kept in its group is unchanged since the scan"
             result.failed.extend((image.file.path, reason) for image in targets)
             continue
-        for image in targets:
-            path = image.file.path
-            if problem := file_problem(image.file):
-                result.failed.append((path, problem))
-                continue
-            try:
-                send2trash(str(path))
-            except Exception as exc:  # send2trash raises platform-specific errors
-                result.failed.append((path, str(exc) or type(exc).__name__))
-            else:
-                result.trashed.append(path)
+        _trash(targets, result)
     return result
+
+
+def remove_files(images: Sequence[HashedImage], remove: Collection[Path]) -> TrashResult:
+    """Send the images in `remove` to the Recycle Bin one by one, with no copy kept.
+
+    Only for photos the user marked themselves, such as the blurry list. A file is
+    left alone if it changed since it was scanned.
+    """
+    result = TrashResult()
+    _trash([image for image in images if image.file.path in remove], result)
+    return result
+
+
+def _trash(targets: Iterable[HashedImage], result: TrashResult) -> None:
+    for image in targets:
+        path = image.file.path
+        if problem := file_problem(image.file):
+            result.failed.append((path, problem))
+            continue
+        try:
+            send2trash(str(path))
+        except Exception as exc:  # send2trash raises platform-specific errors
+            result.failed.append((path, str(exc) or type(exc).__name__))
+        else:
+            result.trashed.append(path)

@@ -29,6 +29,8 @@ _EXIF_ORIENTATION = 0x0112
 _EXIF_IFD = 0x8769
 _EXIF_DATETIME_ORIGINAL = 0x9003
 _EXIF_DATETIME = 0x0132
+_EXIF_SUBSEC_ORIGINAL = 0x9291
+_EXIF_SUBSEC = 0x9290
 
 
 def _raw_preview(source: str | io.BytesIO) -> tuple[io.BytesIO | Image.Image, tuple[int, int]]:
@@ -50,12 +52,20 @@ def _raw_preview(source: str | io.BytesIO) -> tuple[io.BytesIO | Image.Image, tu
 
 
 def _taken_at(exif: Image.Exif) -> float | None:
-    """EXIF capture time as a local timestamp, or None."""
-    value = exif.get_ifd(_EXIF_IFD).get(_EXIF_DATETIME_ORIGINAL) or exif.get(_EXIF_DATETIME)
+    """EXIF capture time as a local timestamp, or None. Keeps fractions of a second, so burst shots stay in order."""
+    ifd = exif.get_ifd(_EXIF_IFD)
+    value = ifd.get(_EXIF_DATETIME_ORIGINAL) or exif.get(_EXIF_DATETIME)
     try:
-        return datetime.strptime(str(value).strip(" \x00")[:19], "%Y:%m:%d %H:%M:%S").timestamp()
+        seconds = datetime.strptime(str(value).strip(" \x00")[:19], "%Y:%m:%d %H:%M:%S").timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         return None
+    return seconds + _fraction(ifd.get(_EXIF_SUBSEC_ORIGINAL) or ifd.get(_EXIF_SUBSEC))
+
+
+def _fraction(subsec: object) -> float:
+    """EXIF SubSecTime digits ("25" means 0.25 s) as a fraction of a second; 0 if unreadable."""
+    digits = str(subsec or "").strip(" \x00")
+    return int(digits) / 10 ** len(digits) if digits.isdigit() else 0.0
 
 
 def load_upright(

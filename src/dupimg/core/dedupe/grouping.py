@@ -8,7 +8,9 @@ from itertools import combinations
 from pathlib import Path
 from typing import Literal
 
+from ..ai.analysis import BLUR_CANDIDATE, blur_ratios
 from ..imaging.hashing import HashedImage
+from .bursts import SPAN_LIMIT
 from .keeper import rank, suggested_removals
 from .structures import BKTree, UnionFind, hamming
 
@@ -16,9 +18,11 @@ DEFAULT_THRESHOLD = 6
 MAX_THRESHOLD = 16
 DEFAULT_SCENE_SIMILARITY = 0.92
 
-# (path, path, cosine similarity), as made by ai.scenes.scene_pairs
+# (path, path, similarity), as made by ai.scenes.scene_pairs and bursts.burst_pairs
 ScenePair = tuple[Path, Path, float]
-GroupKind = Literal["exact", "similar", "scene"]  # scene: linked by the AI, not by hashes alone
+# burst: needed a burst link (bursts.burst_pairs); scene: needed an AI link;
+# blurry: not duplicates, but photos in no group that are much softer than those taken around them
+GroupKind = Literal["exact", "similar", "burst", "scene", "blurry"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +31,7 @@ class DuplicateGroup:
     kind: GroupKind
     max_distance: int
     suggested: frozenset[Path] = field(default=frozenset(), compare=False)  # default removal marks
+    ratios: tuple[float, ...] = field(default=(), compare=False)  # blurry only: sharpness against nearby photos
 
     @property
     def keeper(self) -> HashedImage:
@@ -43,19 +48,24 @@ def build_groups(
     threshold: int = DEFAULT_THRESHOLD,
     scene_pairs: Iterable[ScenePair] = (),
     scene_similarity: float = DEFAULT_SCENE_SIMILARITY,
+    burst_pairs: Iterable[ScenePair] = (),
 ) -> list[DuplicateGroup]:
     """Group images whose bytes match or whose pHashes are within `threshold` bits.
 
-    Pairs from `scene_pairs` at or above `scene_similarity` are linked too; a group
-    that needed such a link has kind "scene". Matches are transitive, so a group can
-    chain A~B~C even when A and C are further apart than the threshold. Largest
-    reclaimable space comes first.
+    Pairs from `burst_pairs` are linked too (kind "burst"), then pairs from
+    `scene_pairs` at or above `scene_similarity` (kind "scene"). These soft links
+    are made strongest first and never stretch a group over more than SPAN_LIMIT
+    seconds, so a long event does not chain into one group; hash matches have no
+    time limit. Matches are transitive, so a group can chain A~B~C even when A
+    and C are further apart than the threshold. Largest reclaimable space comes first.
     """
-    links = UnionFind(len(images))
+    links = _SpanLinks(images)
     _link_by_hash(links, images, threshold)
-    # Remember the hash-only grouping, to tell which groups the AI links created.
-    hash_group = [links.find(index) for index in range(len(images))]
-    _link_scenes(links, images, scene_pairs, scene_similarity)
+    # Remember the grouping before each kind of soft link, to tell which kind a group needed.
+    hash_group = links.snapshot()
+    _link_soft(links, images, burst_pairs, min_score=-1.0)
+    burst_group = links.snapshot()
+    _link_soft(links, images, scene_pairs, scene_similarity)
 
     members: dict[int, list[int]] = {}
     for index in range(len(images)):
@@ -64,10 +74,45 @@ def build_groups(
     groups = []
     for indexes in members.values():
         if len(indexes) > 1:
-            needed_scene_link = len({hash_group[index] for index in indexes}) > 1
-            groups.append(_make_group([images[index] for index in indexes], needed_scene_link))
+            if len({burst_group[index] for index in indexes}) > 1:
+                needed: GroupKind | None = "scene"
+            elif len({hash_group[index] for index in indexes}) > 1:
+                needed = "burst"
+            else:
+                needed = None
+            groups.append(_make_group([images[index] for index in indexes], needed))
     groups.sort(key=lambda group: (-group.reclaimable, str(group.keeper.file.path)))
     return groups
+
+
+class _SpanLinks(UnionFind):
+    """Union-find that also knows the earliest and latest capture time in each set."""
+
+    def __init__(self, images: Sequence[HashedImage]) -> None:
+        super().__init__(len(images))
+        self._span = {index: (image.time, image.time) for index, image in enumerate(images)}
+
+    def union(self, a: int, b: int) -> None:
+        root_a, root_b = self.find(a), self.find(b)
+        if root_a != root_b:
+            merged = self._merged(root_a, root_b)
+            super().union(a, b)
+            self._span[self.find(a)] = merged
+
+    def union_within(self, a: int, b: int, limit: float) -> None:
+        """Join the sets of `a` and `b` unless the result would span more than `limit` seconds."""
+        root_a, root_b = self.find(a), self.find(b)
+        if root_a != root_b:
+            start, end = self._merged(root_a, root_b)
+            if end - start <= limit:
+                self.union(a, b)
+
+    def snapshot(self) -> list[int]:
+        return [self.find(index) for index in range(len(self._span))]
+
+    def _merged(self, root_a: int, root_b: int) -> tuple[float, float]:
+        (start_a, end_a), (start_b, end_b) = self._span[root_a], self._span[root_b]
+        return min(start_a, start_b), max(end_a, end_b)
 
 
 def _link_by_hash(links: UnionFind, images: Sequence[HashedImage], threshold: int) -> None:
@@ -87,27 +132,23 @@ def _link_by_hash(links: UnionFind, images: Sequence[HashedImage], threshold: in
             tree.add(value)
 
 
-def _link_scenes(
-    links: UnionFind, images: Sequence[HashedImage], scene_pairs: Iterable[ScenePair], scene_similarity: float
-) -> None:
-    """Link the pairs that look alike enough, ignoring files that are not in `images`."""
+def _link_soft(links: _SpanLinks, images: Sequence[HashedImage], pairs: Iterable[ScenePair], min_score: float) -> None:
+    """Link the pairs scoring at least `min_score`, strongest first, ignoring files not in `images`."""
     index_of = {image.file.path: index for index, image in enumerate(images)}
-    for path_a, path_b, similarity in scene_pairs:
+    for path_a, path_b, _score in sorted((pair for pair in pairs if pair[2] >= min_score), key=lambda pair: -pair[2]):
         a, b = index_of.get(path_a), index_of.get(path_b)
-        if similarity >= scene_similarity and a is not None and b is not None:
-            links.union(a, b)
+        if a is not None and b is not None:
+            links.union_within(a, b, SPAN_LIMIT)
 
 
-def _make_group(images: Sequence[HashedImage], needed_scene_link: bool) -> DuplicateGroup:
-    kind = _kind(images, needed_scene_link)
+def _make_group(images: Sequence[HashedImage], needed: GroupKind | None) -> DuplicateGroup:
+    kind = needed or _kind(images)
     ranked = tuple(rank(images))
-    suggested = suggested_removals(ranked, same_scene=kind == "scene")
+    suggested = suggested_removals(ranked, same_scene=kind in ("burst", "scene"))
     return DuplicateGroup(ranked, kind, _max_distance(images), suggested)
 
 
-def _kind(images: Sequence[HashedImage], needed_scene_link: bool) -> GroupKind:
-    if needed_scene_link:
-        return "scene"
+def _kind(images: Sequence[HashedImage]) -> GroupKind:
     digests = {image.sha256 for image in images}
     return "exact" if len(digests) == 1 and None not in digests else "similar"
 
@@ -117,3 +158,24 @@ def _max_distance(images: Sequence[HashedImage]) -> int:
     if len(hashes) > 200:  # avoid a quadratic blow-up on huge groups
         return max(hamming(hashes[0], other) for other in hashes)
     return max((hamming(a, b) for a, b in combinations(hashes, 2)), default=0)
+
+
+def blurry_group(images: Sequence[HashedImage], groups: Iterable[DuplicateGroup], limit: float = BLUR_CANDIDATE) -> DuplicateGroup | None:
+    """The analysed photos in none of `groups` that are much softer than photos taken around them, softest first.
+
+    Nothing is suggested for removal: sharpness alone cannot tell a ruined photo from
+    a dark or soft one that is still worth keeping, so the user decides.
+    """
+    analysed = [image for image in images if image.analysis is not None]
+    grouped = {image.file.path for group in groups for image in group.images}
+    found = sorted(
+        (
+            (ratio, str(image.file.path), image)
+            for image, ratio in zip(analysed, blur_ratios([image.analysis for image in analysed]))
+            if ratio < limit and image.file.path not in grouped
+        ),
+        key=lambda item: item[:2],
+    )
+    if not found:
+        return None
+    return DuplicateGroup(tuple(image for *_, image in found), "blurry", 0, ratios=tuple(ratio for ratio, *_ in found))

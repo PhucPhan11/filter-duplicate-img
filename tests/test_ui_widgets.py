@@ -303,8 +303,12 @@ def group_of(*photos, **options):
             group_of(photo("a"), photo("b", phash=0xFFFF_FFFF), scene_pairs=[(Path("a"), Path("b"), 0.99)]),
             "2 photos of the same scene, taken moments apart (matched by AI)",
         ),
+        (
+            group_of(photo("a"), photo("b", phash=0xFFFF_FFFF), burst_pairs=[(Path("a"), Path("b"), 0.9)]),
+            "2 shots of the same view, taken seconds apart",
+        ),
     ],
-    ids=["exact", "similar", "scene"],
+    ids=["exact", "similar", "scene", "burst"],
 )
 def test_group_title_says_why_the_files_match(view, group, title):
     view.show_group(group, ())

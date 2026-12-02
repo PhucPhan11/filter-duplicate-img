@@ -129,3 +129,15 @@ def test_python_dash_m_dupimg_core_runs_the_cli(monkeypatch):
     monkeypatch.setattr(cli, "main", lambda: ran.append(True))
     runpy.run_module("dupimg.core", run_name="__main__")
     assert ran == [True]
+
+
+def test_ai_output_lists_blurry_photos_that_are_in_no_group(run, monkeypatch):
+    photos = [fake_photo(f"{index}.jpg", 100, phash=0xFF << (8 * index)) for index in range(6)]
+    result = ScanResult([*photos, fake_photo("soft.jpg", 20, phash=0x0F0F)])
+    monkeypatch.setattr(cli, "run_scan", lambda *_args, **_kwargs: result)
+    output = run("photos", "--no-cache", "--threshold", "0")
+    assert "Blurry photos in no group (1), none marked:" in output
+    assert next(line for line in output.splitlines() if "soft.jpg" in line).strip().startswith("check   20% as sharp")
+
+    monkeypatch.setattr(cli, "run_scan", lambda *_args, **_kwargs: ScanResult(photos))
+    assert "Blurry" not in run("photos", "--no-cache", "--threshold", "0")

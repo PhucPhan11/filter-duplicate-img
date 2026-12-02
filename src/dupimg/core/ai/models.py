@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Bump when a model or the scoring that feeds the cache changes, so cached analyses are redone.
-MODEL_VERSION = "clip-b32-q8-single/laion-linear/face-landmarker-1"
+MODEL_VERSION = "clip-b32-q8-single/laion-linear/face-landmarker-1/subsec-time"
 
 
 @dataclass(frozen=True, slots=True)

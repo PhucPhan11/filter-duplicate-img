@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -196,7 +197,8 @@ def test_worker_pool_gives_same_result_as_inline(library, monkeypatch):
 def test_scan_reports_progress_and_can_be_cancelled(library):
     events = []
     run_scan([library["root"]], progress=lambda *event: events.append(event))
-    assert events[-1] == ("hashing", 7, 7)
+    assert ("hashing", 7, 7) in events
+    assert events[-1] == ("matching bursts", 6, 6)  # every readable photo
 
     with pytest.raises(ScanCancelled):
         run_scan([library["root"]], cancel=lambda: True)
@@ -263,6 +265,19 @@ def test_recycle_bin_errors_are_reported_and_other_files_still_go(library, monke
     result = actions.remove_from_groups([group], {library["resized"], library["jpeg"], library["rotated"]})
     assert sent == [str(library["rotated"])] and result.trashed == [library["rotated"]]
     assert dict(result.failed) == {library["resized"]: "file is open in another program", library["jpeg"]: "OSError"}
+
+
+def test_single_files_go_to_the_recycle_bin_unless_they_changed(library, trashed, monkeypatch):
+    files = {name: scanner_module.ImageFile(library[name], library[name].stat().st_size, library[name].stat().st_mtime_ns) for name in ("other", "base", "jpeg")}
+    images = [HashedImage(file, None, 0, 1, 1) for file in files.values()]
+    library["jpeg"].write_bytes(b"changed")
+    result = actions.remove_files(images, {library["other"], library["jpeg"]})
+    assert trashed == [str(library["other"])] and result.trashed == [library["other"]]
+    assert [path for path, _reason in result.failed] == [library["jpeg"]]
+
+    monkeypatch.setattr(actions, "send2trash", lambda _path: (_ for _ in ()).throw(OSError("in use")))
+    failed = actions.remove_files(images, {library["base"]}).failed
+    assert failed == [(library["base"], "in use")]
 
 
 def test_one_unsafe_group_does_not_block_the_others(library, trashed):
@@ -552,7 +567,11 @@ def test_long_scan_saves_its_work_along_the_way(library, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_COMMIT_EVERY", 2)
     saved = []
     with HashCache(tmp_path / "cache.db") as cache:
-        run_scan([library["root"]], cache, progress=lambda *_: saved.append(saved_hashes(tmp_path / "cache.db")))
+        run_scan(
+            [library["root"]],
+            cache,
+            progress=lambda phase, *_: phase == "hashing" and saved.append(saved_hashes(tmp_path / "cache.db")),
+        )
     assert 0 < saved[-2] < 6  # some hashes were already safe before the last file
 
 
@@ -562,7 +581,7 @@ def test_folder_with_many_files_reports_progress_while_scanning(tmp_path, monkey
         (tmp_path / f"{index}.jpg").write_bytes(b"broken")
     events = []
     result = run_scan([tmp_path], progress=lambda *event: events.append(event))
-    assert events[0] == ("scanning", 200, 0) and events[-1] == ("hashing", 201, 201)
+    assert events[0] == ("scanning", 200, 0) and events[-1] == ("hashing", 201, 201)  # nothing to match
     assert len(result.skipped) == 201 and not result.images
 
 
@@ -608,3 +627,59 @@ def test_worker_count_fits_the_computer_and_the_windows_limit(library, monkeypat
     monkeypatch.setattr(pipeline.os, "cpu_count", lambda: cpus)
     assert len(run_scan([library["root"] / "sub"], workers=workers).images) == 2
     assert asked == [expected]
+
+
+@pytest.mark.parametrize(("tags", "fraction"), [({0x9291: "25"}, 0.25), ({0x9290: "5"}, 0.5), ({0x9291: "x"}, 0.0), ({}, 0.0)])
+def test_capture_time_keeps_fractions_of_a_second(tmp_path, tags, fraction):
+    exif = Image.Exif()
+    ifd = exif.get_ifd(0x8769)
+    ifd[0x9003] = "2024:05:06 07:08:09"
+    ifd.update(tags)
+    make_picture(1).save(tmp_path / "a.jpg", exif=exif)
+    taken_at = load_upright(tmp_path / "a.jpg")[0].info["taken_at"]
+    assert taken_at == pytest.approx(datetime(2024, 5, 6, 7, 8, 9).timestamp() + fraction, abs=1e-6)
+
+
+def test_hash_file_reports_capture_time_and_a_small_grey_thumbnail(tmp_path):
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x9003] = "2024:05:06 07:08:09"
+    make_picture(1).save(tmp_path / "a.jpg", exif=exif)
+    make_picture(1).save(tmp_path / "b.png")
+    _path, _sha, _phash, _w, _h, taken_at, thumb, error = hash_file(str(tmp_path / "a.jpg"), need_sha=False)
+    assert error is None and taken_at == datetime(2024, 5, 6, 7, 8, 9).timestamp()
+    assert len(thumb) == 96 * 64
+    assert hash_file(str(tmp_path / "b.png"), need_sha=True)[5] is None
+
+
+def test_image_time_is_the_capture_time_or_else_the_file_time():
+    assert fake("a", mtime=3_000_000_000).time == 3.0
+    assert replace(fake("a", mtime=3_000_000_000), taken_at=7.5).time == 7.5
+
+
+def test_cache_keeps_capture_time_and_thumbnail(tmp_path):
+    image = replace(fake("a.jpg"), taken_at=12.25, thumb=bytes(range(256)) * 24)
+    with HashCache(tmp_path / "cache.db") as cache:
+        cache.put(image)
+    with HashCache(tmp_path / "cache.db") as cache:
+        cached = cache.get(image.file)
+    assert (cached.taken_at, cached.thumb) == (12.25, image.thumb)
+
+
+def test_cache_from_an_older_version_is_upgraded_and_its_files_hashed_again(library, tmp_path, monkeypatch):
+    db = sqlite3.connect(tmp_path / "cache.db")
+    db.execute(
+        "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,"
+        " sha256 TEXT, phash TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL)"
+    )
+    stat = library["other"].stat()
+    db.execute("INSERT INTO files VALUES (?, ?, ?, NULL, '0', 1, 1)", (str(library["other"]), stat.st_size, stat.st_mtime_ns))
+    db.commit()
+    db.close()
+    calls = []
+    real_hash_file = pipeline.hash_file
+    monkeypatch.setattr(pipeline, "hash_file", lambda path, need_sha: calls.append(path) or real_hash_file(path, need_sha))
+    with HashCache(tmp_path / "cache.db") as cache:
+        result = run_scan([library["other"].parent], cache)
+    assert str(library["other"]) in calls
+    (other,) = [image for image in result.images if image.file.path == library["other"]]
+    assert other.thumb and other.phash != 0

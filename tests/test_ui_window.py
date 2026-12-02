@@ -312,6 +312,79 @@ def test_ai_option_and_scene_slider_change_the_groups(qtbot, window, monkeypatch
     assert totals(window) == "No duplicate groups." and not window._duplicates._settings._scene.isVisible()
 
 
+def test_burst_option_changes_the_groups_and_keeps_every_shot(qtbot, window, monkeypatch):
+    result = ScanResult([photo(A, 4096, 0), photo(B, 2048, 0xFFFF_FFFF)], burst_pairs=[(A, B, 0.9)])
+    scan_fake(qtbot, window, monkeypatch, result)
+    assert [group.kind for group in window._duplicates._session.groups] == ["burst"]
+    assert "burst" in window._duplicates._group_list.item(0).text() and marked(window) == set()
+
+    window._duplicates._settings._bursts_box.setChecked(False)
+    assert totals(window) == "No duplicate groups."
+    window._duplicates._settings._bursts_box.setChecked(True)
+    assert totals(window).startswith("1 group")
+
+
+def test_compare_dialog_marks_files_like_the_cards_and_keeps_the_last_one(qtbot, window, monkeypatch):
+    scan_fake(qtbot, window, monkeypatch, two_pairs())
+    button(window, "Compare closely…").click()
+    dialog = window._duplicates._compare
+    assert set(dialog.panes) == {str(A), str(B)} and dialog.isModal()
+
+    dialog.panes[str(B)].remove_box.click()  # unmark B
+    assert marked(window) == {"d.jpg"} and not cards(window)["b.jpg"]._toggle.isChecked()
+    dialog.panes[str(A)].remove_box.click()
+    dialog.panes[str(B)].remove_box.click()  # would leave nothing in the group
+    assert marked(window) == {"a.jpg", "d.jpg"}
+    assert not dialog.panes[str(B)].remove_box.isChecked()
+    assert "At least one file" in window.statusBar().currentMessage()
+
+    dialog.reject()
+    qtbot.waitUntil(lambda: window._duplicates._compare is None)
+
+
+def test_closing_the_window_closes_the_compare_dialog(qtbot, window, monkeypatch):
+    scan_fake(qtbot, window, monkeypatch, two_pairs())
+    button(window, "Compare closely…").click()
+    dialog = window._duplicates._compare
+    window.close()
+    assert not dialog.isVisible()
+
+
+def blurry_scan(folder: Path) -> ScanResult:
+    """Six sharp photos and two much softer ones, all different, taken within a minute."""
+    images = []
+    for index, sharpness in enumerate([100.0] * 6 + [20.0, 10.0]):
+        path = folder / f"{index}.jpg"
+        make_picture(index).save(path)
+        stat = path.stat()
+        found = Analysis(b"", sharpness, 0.0, 0.0, 5.0, 0, 0.0, float(index))
+        images.append(HashedImage(ImageFile(path, stat.st_size, stat.st_mtime_ns), None, 0xFF << (8 * index), 100, 100, found))
+    return ScanResult(images)
+
+
+def test_blurry_photos_are_listed_unmarked_and_any_of_them_can_be_removed(qtbot, window, monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(models, "missing", lambda: [])
+    monkeypatch.setattr(actions, "send2trash", lambda path: sent.append(Path(path).name))
+    monkeypatch.setattr(dialogs, "confirm_removal", lambda *_: True)
+    window._duplicates._settings._ai_box.setChecked(True)
+    set_threshold(window, 0)
+    scan_fake(qtbot, window, monkeypatch, blurry_scan(tmp_path))
+
+    assert window._duplicates._group_list.item(0).text().startswith("2 blurry photos")
+    assert list(cards(window)) == ["7.jpg", "6.jpg"] and marked(window) == set()
+    assert "suggested" not in " ".join(label.text() for label in cards(window)["7.jpg"].findChildren(QLabel))
+    assert "10% as sharp" in " ".join(label.text() for label in cards(window)["7.jpg"].findChildren(QLabel))
+    assert totals(window).startswith("0 groups · 2 blurry photos · 0 files marked")
+
+    for card in cards(window).values():
+        card._toggle.click()
+    assert marked(window) == {"6.jpg", "7.jpg"}
+    button(window, "Move to Recycle Bin").click()
+    assert sorted(sent) == ["6.jpg", "7.jpg"]
+    assert window._duplicates._group_list.count() == 0 and totals(window) == "No duplicate groups."
+
+
 # --- removal ---------------------------------------------------------------
 
 

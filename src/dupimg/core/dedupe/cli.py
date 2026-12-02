@@ -1,4 +1,4 @@
-"""Debug printout of duplicate groups: python -m dupimg.core <folder>... [--threshold N] [--ai]"""
+"""Debug printout of duplicate groups: python -m dupimg.core <folder>... [--threshold N] [--ai] [--no-bursts]"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from ...util import human_size, plural
 from .. import ai
 from ..ai.analysis import assess
 from .cache import HashCache
-from .grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, DuplicateGroup, build_groups
+from .grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, DuplicateGroup, blurry_group, build_groups
 from .pipeline import ScanResult, run_scan
 
 
@@ -20,6 +20,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--ai", action="store_true", help="score photo quality and group photos of the same scene")
     parser.add_argument("--scene-similarity", type=float, default=DEFAULT_SCENE_SIMILARITY)
+    parser.add_argument("--no-bursts", action="store_true", help="do not group shots taken seconds apart that show the same view")
     args = parser.parse_args()
     if args.ai and not ai.installed():
         parser.error("--ai needs the ai extra: uv sync --extra ai")
@@ -59,6 +60,14 @@ def _print_group(number: int, group: DuplicateGroup) -> None:
         print(f"  {mark} {image.width}x{image.height} {human_size(image.file.size):>9}  {image.file.path}{note}")
 
 
+def _print_blurry(group: DuplicateGroup | None) -> None:
+    if group is None:
+        return
+    print(f"\nBlurry photos in no group ({len(group.images)}), none marked:")
+    for image, ratio in zip(group.images, group.ratios):
+        print(f"  check  {ratio:4.0%} as sharp as nearby photos  {image.file.path}")
+
+
 def _print_summary(result: ScanResult, groups: list[DuplicateGroup]) -> None:
     total = sum(group.reclaimable for group in groups)
     print(f"\n{len(result.images)} images, {plural(len(groups), 'group')}, {human_size(total)} reclaimable, {len(result.skipped)} skipped")
@@ -71,9 +80,11 @@ def main() -> None:
     sys.stdout.reconfigure(errors="backslashreplace")
     args = _parse_args()
     result = _scan(args)
-    groups = build_groups(result.images, args.threshold, result.scene_pairs, args.scene_similarity)
+    bursts = [] if args.no_bursts else result.burst_pairs
+    groups = build_groups(result.images, args.threshold, result.scene_pairs, args.scene_similarity, bursts)
     for number, group in enumerate(groups, 1):
         _print_group(number, group)
+    _print_blurry(blurry_group(result.images, groups))
     _print_summary(result, groups)
 
 

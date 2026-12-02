@@ -16,15 +16,21 @@ from .image_card import THUMB_SIZE, ImageCard
 
 def _title(group: DuplicateGroup) -> str:
     count = len(group.images)
+    if group.kind == "blurry":
+        return f"{count} photos much softer than others taken around the same time. Nothing is marked: check them first"
     if group.kind == "exact":
         return f"{count} byte-identical files"
+    if group.kind == "burst":
+        return f"{count} shots of the same view, taken seconds apart"
     if group.kind == "scene":
         return f"{count} photos of the same scene, taken moments apart (matched by AI)"
     return f"{count} similar images (up to {group.max_distance} of 64 hash bits differ)"
 
 
-def _verdicts(group: DuplicateGroup) -> list[str]:
+def verdicts(group: DuplicateGroup) -> list[str]:
     """One line of AI feedback per image; all empty unless every image was analysed."""
+    if group.kind == "blurry":
+        return [f"{ratio:.0%} as sharp as photos taken around it" for ratio in group.ratios]
     if not all(image.analysis for image in group.images):
         return [""] * len(group.images)
     return [
@@ -51,6 +57,7 @@ class _CardScrollArea(QScrollArea):
 class GroupView(QWidget):
     remove_toggled = Signal(object, bool)  # Path, marked for removal
     keep_all_requested = Signal()
+    compare_requested = Signal()
 
     def __init__(self, loader: ThumbnailLoader, parent=None) -> None:
         super().__init__(parent)
@@ -61,8 +68,12 @@ class GroupView(QWidget):
         self._title = QLabel()
         self._keep_all = QPushButton("Keep all in this group")
         self._keep_all.clicked.connect(self.keep_all_requested)
+        self._compare = QPushButton("Compare closely…")
+        self._compare.setToolTip("Zoom in on every photo of this group at once, to check eyes and focus")
+        self._compare.clicked.connect(self.compare_requested)
         header = QHBoxLayout()
         header.addWidget(self._title, 1)
+        header.addWidget(self._compare)
         header.addWidget(self._keep_all)
 
         self._scroll = _CardScrollArea()
@@ -77,6 +88,7 @@ class GroupView(QWidget):
     def show_group(self, group: DuplicateGroup | None, removed: Collection[Path]) -> None:
         self._cards = {}
         self._keep_all.setVisible(group is not None)
+        self._compare.setVisible(group is not None)
         if group is None:
             self._title.setText("")
             self._show_placeholder()
@@ -98,9 +110,10 @@ class GroupView(QWidget):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        for image, verdict in zip(group.images, _verdicts(group)):
+        for image, verdict in zip(group.images, verdicts(group)):
             path = image.file.path
-            card = ImageCard(image, suggested=image is group.keeper, removed=path in removed, verdict=verdict)
+            suggested = image is group.keeper and group.kind != "blurry"
+            card = ImageCard(image, suggested=suggested, removed=path in removed, verdict=verdict)
             card.remove_toggled.connect(self.remove_toggled)
             layout.addWidget(card)
             self._cards[str(path)] = card

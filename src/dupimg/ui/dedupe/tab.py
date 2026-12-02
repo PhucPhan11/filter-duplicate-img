@@ -11,7 +11,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QSplitter, QVBoxLayout, QWidget
 
 from ...core.ai import models
-from ...core.dedupe.actions import remove_from_groups
+from ...core.dedupe.actions import remove_files, remove_from_groups
 from ...core.dedupe.grouping import DuplicateGroup
 from ...core.dedupe.pipeline import ScanResult
 from ...core.dedupe.review import ReviewSession
@@ -19,9 +19,10 @@ from ...core.imaging.scanner import Skipped
 from ...util import plural
 from ..common import dialogs
 from ..common.thumbnails import ThumbnailLoader
+from .compare_dialog import CompareDialog
 from .folder_picker import FolderPicker
 from .group_list import GroupList
-from .group_view import GroupView
+from .group_view import GroupView, verdicts
 from .scan_progress import ScanProgress
 from .scan_settings import ScanSettings
 from .scan_worker import ScanWorker
@@ -48,6 +49,7 @@ class DuplicatesTab(QWidget):
         self._session = ReviewSession()
         self._skipped: Skipped = []
         self._worker: ScanWorker | None = None
+        self._compare: CompareDialog | None = None
         self._loader = loader
 
         self._create_widgets()
@@ -75,6 +77,7 @@ class DuplicatesTab(QWidget):
         self._group_list.currentRowChanged.connect(self._show_current_group)
         self._group_view.remove_toggled.connect(self._on_remove_toggled)
         self._group_view.keep_all_requested.connect(self._keep_all_in_current_group)
+        self._group_view.compare_requested.connect(self._compare_current_group)
         self._summary.skipped_clicked.connect(lambda: dialogs.show_skipped(self, self._skipped))
         self._summary.trash_clicked.connect(self._move_to_recycle_bin)
         self._summary.watermark_clicked.connect(self._watermark_kept)
@@ -159,6 +162,8 @@ class DuplicatesTab(QWidget):
 
     def shutdown(self) -> None:
         """Stop a running scan and wait for it, before the window closes."""
+        if self._compare:
+            self._compare.reject()
         if self._worker:
             self._worker.cancel()
             self._worker.wait()
@@ -181,11 +186,12 @@ class DuplicatesTab(QWidget):
         current = self._current_group()
         anchor = current.keeper.file.path if current else None
         with _wait_cursor():
-            self._session.regroup(self._settings.threshold, self._settings.use_ai, self._settings.scene_similarity)
+            settings = self._settings
+            self._session.regroup(settings.threshold, settings.use_ai, settings.scene_similarity, settings.use_bursts)
 
         # The session is updated first: changing the list can already show a group.
-        self._group_list.set_groups(self._session.groups)
-        if self._session.groups:
+        self._group_list.set_groups(self._session.listed)
+        if self._session.listed:
             self._group_list.setCurrentRow(self._row_containing(anchor))
         else:
             self._group_view.show_group(None, ())
@@ -193,14 +199,14 @@ class DuplicatesTab(QWidget):
 
     def _row_containing(self, path: Path | None) -> int:
         """The row of the group holding `path`, or the first row if no group does."""
-        for row, group in enumerate(self._session.groups):
+        for row, group in enumerate(self._session.listed):
             if any(image.file.path == path for image in group.images):
                 return row
         return 0
 
     def _current_group(self) -> DuplicateGroup | None:
         row = self._group_list.currentRow()
-        groups = self._session.groups
+        groups = self._session.listed
         return groups[row] if 0 <= row < len(groups) else None
 
     def _show_current_group(self) -> None:
@@ -210,12 +216,28 @@ class DuplicatesTab(QWidget):
         group = self._current_group()
         if group is None:
             return
-        if not self._session.set_removed(group, path, removed):
-            self._group_view.set_removed(path, False)
+        accepted = self._session.set_removed(group, path, removed)
+        now_removed = path in self._session.marked
+        self._group_view.set_removed(path, now_removed)
+        if self._compare:
+            self._compare.set_removed(path, now_removed)
+        if not accepted:
             self._show_status("At least one file in each group has to be kept.", 5000)
             return
-        self._group_view.set_removed(path, removed)
         self._update_totals()
+
+    def _compare_current_group(self) -> None:
+        group = self._current_group()
+        if group is None:
+            return
+        self._compare = CompareDialog(group, self._session.marked, verdicts(group), self)
+        self._compare.remove_toggled.connect(self._on_remove_toggled)
+        self._compare.finished.connect(self._on_compare_closed)
+        self._compare.show()
+
+    def _on_compare_closed(self) -> None:
+        self._compare.deleteLater()
+        self._compare = None
 
     def _keep_all_in_current_group(self) -> None:
         group = self._current_group()
@@ -237,6 +259,10 @@ class DuplicatesTab(QWidget):
             return
         with _wait_cursor():
             result = remove_from_groups(session.groups, session.marked)
+            if session.blurry:  # photos with no copy, each marked by the user
+                single = remove_files(session.blurry.images, session.marked)
+                result.trashed += single.trashed
+                result.failed += single.failed
 
         # Drop everything we tried to remove: failures are gone, changed, or need a rescan.
         attempted = set(result.trashed) | {path for path, _reason in result.failed}

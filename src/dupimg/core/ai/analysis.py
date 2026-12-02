@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from statistics import median
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,11 @@ EYES_CLOSED = 0.5
 CLIPPED = 0.15
 # A same-scene photo is only suggested for removal when it is this many points behind the keeper.
 REJECT_GAP = 1.5
+# A photo in no group is listed as blurry below this share of the sharpness of photos taken around it.
+BLUR_CANDIDATE = 0.35
+# "Around it": within this many seconds. With fewer than BLUR_NEIGHBOURS photos there, the whole folder.
+BLUR_WINDOW = 120.0
+BLUR_NEIGHBOURS = 5
 
 
 def _relative_sharpness(analysis: Analysis, sharpest: float) -> float:
@@ -76,3 +82,28 @@ def assess(analyses: Sequence[Analysis]) -> list[tuple[float, list[str]]]:
     """The (score, reasons) of each photo, judged against the others."""
     sharpest = max((analysis.sharpness for analysis in analyses), default=0.0)
     return [(score, reasons(analysis, sharpest)) for analysis, score in zip(analyses, scores(analyses))]
+
+
+def blur_ratios(analyses: Sequence[Analysis], window: float = BLUR_WINDOW) -> list[float]:
+    """Each photo's sharpness as a share of the median sharpness of photos taken within `window` seconds.
+
+    Comparing with nearby photos means a dark room is judged against the dark room,
+    not against a bright hall photographed an hour later.
+    """
+    if not analyses:
+        return []
+    everyone = median(analysis.sharpness for analysis in analyses)
+    order = sorted(range(len(analyses)), key=lambda index: analyses[index].taken_at)
+    times = [analyses[index].taken_at for index in order]
+    ratios = [1.0] * len(analyses)
+    first = last = 0  # the photos at positions first..last-1 are within the window
+    for position, index in enumerate(order):
+        while times[first] < times[position] - window:
+            first += 1
+        while last < len(order) and times[last] <= times[position] + window:
+            last += 1
+        nearby = [analyses[order[other]].sharpness for other in range(first, last)]
+        reference = median(nearby) if len(nearby) >= BLUR_NEIGHBOURS else everyone
+        if reference > 0:
+            ratios[index] = analyses[index].sharpness / reference
+    return ratios

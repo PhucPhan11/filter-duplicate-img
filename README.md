@@ -16,11 +16,13 @@ uv run python -m dupimg
 ```
 
 1. **Add folder…** for each folder to search (subfolders are included), then **Scan**.
-2. Pick a group on the left. The suggested keeper (highest resolution, then lossless format, larger file, older file) is marked **Keep**; the rest are marked **Remove**. Click a button to flip it, or **Keep all in this group** to skip the group.
+2. Pick a group on the left. The suggested keeper (highest resolution, then lossless format, larger file, older file) is marked **Keep**; the rest are marked **Remove**. Click a button to flip it, or **Keep all in this group** to skip the group. **Compare closely…** shows every photo of the group side by side: scroll to zoom and drag to move, and all of them follow, so you can check eyes and focus on the same spot.
 3. **Move to Recycle Bin** removes everything marked. Files can be restored from the Recycle Bin.
 4. Optionally, **Watermark kept photos…** opens every photo you keep (everything not marked **Remove**) in the **Watermark** tab.
 
 The **Similarity tolerance** slider sets how many of the 64 perceptual-hash bits may differ (0 = strictest, 16 = loosest, default 6). Moving it regroups without rescanning.
+
+**Group burst shots** (on by default) also groups photos taken up to 20 seconds apart that show the same view, even when the frame moved or zoomed a little, which the hash alone misses. Each burst shot is a separate photo, so only true copies are marked **Remove**; you choose the rest. Groups joined this way never span more than two minutes.
 
 Hashes are cached in `%LOCALAPPDATA%\dupimg\cache.db`, so later scans only read new or changed files.
 
@@ -51,6 +53,7 @@ Tick **AI analysis** before scanning. Everything runs offline on your computer; 
 
 - **Better keeper:** each photo is scored for focus, exposure, closed eyes (MediaPipe face landmarks) and looks (LAION aesthetic score on CLIP). In a group, the best shot is suggested as the keeper, and the review pane shows each photo's score and problems ("blurry", "eyes closed", "overexposed", "too dark").
 - **Same-scene groups:** photos taken within two minutes of each other that CLIP sees as alike (burst shots, small changes of angle or pose) are grouped even when their hashes differ. These are different shots, so only the clearly worse ones are marked **Remove** by default. The **Same-scene similarity** slider (0.80–0.99, default 0.92) sets how alike they must be.
+- **Blurry photos:** photos in no group that are much softer (below 35%) than the photos taken within two minutes of them are listed last, as **Blurry photos**, softest first. Nothing there is marked: sharpness alone cannot tell a ruined shot from a dark or soft one worth keeping, so mark the ones to remove yourself.
 
 ## Command-line preview
 
@@ -59,6 +62,7 @@ Prints the groups without opening the GUI or touching any file:
 ```bash
 uv run python -m dupimg.core "C:\path\to\photos" --threshold 6
 uv run python -m dupimg.core "C:\path\to\photos" --ai --scene-similarity 0.92
+uv run python -m dupimg.core "C:\path\to\photos" --no-bursts
 ```
 
 ## Tests

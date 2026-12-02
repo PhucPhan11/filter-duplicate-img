@@ -31,12 +31,12 @@ Each layer is split by feature. Package `__init__.py` files re-export nothing: i
 
 | Package | Holds |
 |---|---|
-| `core/imaging/` | `scanner` (finding files, `ImageFile`, `file_problem`), `decode` (every image decode: `load_upright`, `load_full`, RAW, HEIC), `hashing` (`HashedImage`, `hash_file`) |
-| `core/dedupe/` | `structures`, `grouping`, `keeper`, `pipeline` (`run_scan`), `cache`, `review` (`ReviewSession`), `actions` (Recycle Bin), `cli` (run by `core/__main__.py`) |
+| `core/imaging/` | `scanner` (finding files, `ImageFile`, `file_problem`), `decode` (every image decode: `load_upright`, `load_full`, RAW, HEIC, EXIF capture time), `hashing` (`HashedImage`, `hash_file`) |
+| `core/dedupe/` | `structures`, `grouping` (`build_groups`, `blurry_group`), `bursts` (`burst_pairs`), `keeper`, `pipeline` (`run_scan`), `cache`, `review` (`ReviewSession`), `actions` (Recycle Bin), `cli` (run by `core/__main__.py`) |
 | `core/ai/` | optional AI analysis |
 | `core/watermark/` | `settings`, `naming`, `render`, `export` |
 | `ui/common/` | `thumbnails`, `dialogs`, `widgets` (`LabeledSlider`) |
-| `ui/dedupe/` | `tab` (`DuplicatesTab`) and its widgets, `scan_worker` |
+| `ui/dedupe/` | `tab` (`DuplicatesTab`) and its widgets, `compare_dialog`, `scan_worker` |
 | `ui/watermark/` | `tab` (`WatermarkTab`), `panel`, `anchor_picker`, `export_worker` |
 | `ui/main_window.py` | the two tabs, the shared status bar and `ThumbnailLoader` |
 
@@ -44,7 +44,7 @@ Each layer is split by feature. Package `__init__.py` files re-export nothing: i
 
 ### Data flow
 
-`scanner.scan` → `ImageFile(path, size, mtime_ns)` → `pipeline.run_scan` → `HashedImage(file, sha256, phash, width, height, analysis)` → `grouping.build_groups(images, threshold, scene_pairs, scene_similarity)` → `DuplicateGroup(images, kind, max_distance, suggested)` → `actions.remove_from_groups(groups, remove_paths)`.
+`scanner.scan` → `ImageFile(path, size, mtime_ns)` → `pipeline.run_scan` → `HashedImage(file, sha256, phash, width, height, analysis, taken_at, thumb)` (+ `ScanResult.burst_pairs` / `scene_pairs`) → `grouping.build_groups(images, threshold, scene_pairs, scene_similarity, burst_pairs)` → `DuplicateGroup(images, kind, max_distance, suggested)` → `actions.remove_from_groups(groups, remove_paths)`. With AI, `grouping.blurry_group(images, groups)` adds one more `DuplicateGroup` of kind `"blurry"`, removed with `actions.remove_files`.
 
 Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slow (disk + decode) and runs once; `build_groups` is pure and cheap, so `review.ReviewSession` re-runs it on the in-memory `HashedImage` list each time a slider value changes (after a drag, on release).
 
@@ -60,7 +60,16 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 - **Pixel decoding must match between hashing and thumbnails**: both apply `ImageOps.exif_transpose` and use `img.draft` for JPEG speed. `core/imaging/decode.py` registers the HEIC opener as an import side effect; `ui/common/thumbnails.py` imports it for that reason.
 - **Camera RAW goes through `decode._raw_preview`** (rawpy): the embedded JPEG preview is hashed and shown, while width/height report the full sensor size. So a RAW and its same-shot JPEG group together, and `keeper.rank` puts the RAW first. Add new formats in `scanner.RAW_EXTENSIONS` / `IMAGE_EXTENSIONS`; all decoding (hashing and thumbnails) goes through `decode.load_upright`.
 - **Scripts that call `run_scan` on more than `_INLINE_LIMIT` files must be real files with an `if __name__ == "__main__"` guard**, not stdin/heredocs, or the spawned workers crash.
+- **Every hashed file also gets `taken_at` (EXIF, with SubSecTime fractions) and `thumb`** (a `hashing.THUMB_SIZE` greyscale thumbnail, 6 KB) from the same decode. `HashedImage.time` is `taken_at`, else `analysis.taken_at`, else mtime. The `files` cache table gained both columns later: `cache._open` adds them to older caches with `ALTER TABLE`, and `pipeline._split_cached` treats a cached row without `thumb` as a miss, so old caches re-hash once.
 - **pHash is stored as hex text in SQLite** because it is an unsigned 64-bit value. The cache lives at `%LOCALAPPDATA%\dupimg\cache.db`, keyed by path with size + mtime_ns validation. A file that is not a database is renamed to `cache.db.broken-N` (never deleted) and replaced; an `OperationalError`, such as a locked database, is raised and leaves the file alone.
+
+### Bursts and soft links (`core/dedupe/bursts.py`, `grouping.py`)
+
+pHash misses a re-shot that moved or zoomed slightly. After hashing, `run_scan` calls `bursts.burst_pairs`: photos sorted by `time`, a run breaks after a gap over `BURST_GAP` (20 s), and each photo is compared with the last `LOOKBACK` (3) of its run by `shift_similarity` (normalised correlation of one thumbnail's centre against the other's, shifted ±12/±8 px at zoom 0.9/1.0/1.1). Pairs at or above `MIN_SIMILARITY` (0.85) go to `ScanResult.burst_pairs`. Numbers come from `photo-dedupe-skill/SKILL.md` (different scenes ≈ 0.3–0.5; same backdrop, different people ≈ 0.85, sorted out in review). `_Features` precomputes each photo's windows so a pair costs two small matrix–vector products.
+
+- **Burst and AI scene links are "soft"**: `build_groups` adds them after hash links, strongest first, and `_SpanLinks.union_within` refuses a link that would make a group span more than `bursts.SPAN_LIMIT` (120 s), so a long event does not chain into one group. Hash links have no time limit.
+- **Kind `"burst"`** means the group needed a burst link but no AI link; `"scene"` wins when an AI link was needed. Both use `suggested_removals(same_scene=True)`, so without AI a burst group suggests only true copies (same SHA or pHash ≤ `SHOT_DISTANCE`).
+- `ReviewSession.regroup(..., use_bursts)` and the CLI's `--no-bursts` drop the burst pairs.
 
 ### AI analysis (`core/ai/`, optional `ai` extra)
 
@@ -71,6 +80,7 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 - **`Embedder` runs one image at a time.** The model is dynamically quantised, so in a batch each image changes the scores of the others.
 - **Models** are pinned by URL + SHA-256 in `ai.models` and downloaded to `%LOCALAPPDATA%\dupimg\models` on first use; the tiny aesthetic head ships as `core/ai/aesthetic_b32.npy` (weights then bias). Changing a model or how an `Analysis` is computed must bump `models.MODEL_VERSION`, which invalidates the `analysis` cache table.
 - **Kind `"scene"`** means the group needed an embedding link (its members span more than one hash-only component). `keeper.rank` with analyses splits a group into shots (same SHA or pHash ≤ `SHOT_DISTANCE`), orders shots by `ai.analysis.scores` (relative to the group, so only compare within one). Inside a shot, `keeper.shots` puts much blurrier copies last and otherwise keeps the old file order, so a RAW stays ahead of its JPEG. `rank` and `suggested_removals` must both use that order, or a shot's only sharp file can be suggested for removal. For scene groups `suggested_removals` keeps the best file of every shot unless it is `REJECT_GAP` worse than the keeper or has a flaw the keeper lacks; if any photo was not analysed, it keeps the best file of every shot.
+- **Kind `"blurry"`** (`grouping.blurry_group`) is not a duplicate group: analysed photos in no group whose `ai.analysis.blur_ratios` (sharpness ÷ median sharpness of photos within `BLUR_WINDOW` seconds, or the whole folder with fewer than `BLUR_NEIGHBOURS` there) is below `BLUR_CANDIDATE`, softest first, with the ratios in `DuplicateGroup.ratios`. Nothing in it is suggested. `ReviewSession.blurry` holds it, `ReviewSession.listed` is what the UI lists (`groups`, then `blurry`), and `session.groups` stays duplicates only.
 - Tests in `tests/test_ai.py` fake the models (`models.missing`, `Embedder.embed`, `analyzer.faces_installed`); one test runs the real models only when they are already downloaded.
 
 ### Removal safety invariants (`core/dedupe/actions.py`)
@@ -80,6 +90,7 @@ These are enforced in the core, not just the UI, and are covered by tests. Prese
 - The only removal path is `send2trash`; there is no permanent delete.
 - A group is skipped entirely unless at least one file *not* marked for removal still has the size and mtime it had when scanned. Existing is not enough: a replaced file may not be a copy.
 - A file whose size or mtime changed since the scan is left alone and reported in `TrashResult.failed`. Both checks use `scanner.file_problem`.
+- The one exception to keeping a file per group is the blurry list: its photos have no copies, so `actions.remove_files` trashes each one the user marked (still with the `file_problem` check), and `ReviewSession.set_removed` lets every file of a `"blurry"` group be marked. Nothing in it is ever marked by default.
 
 Tests monkeypatch `actions.send2trash`; do not let tests send real files to the Recycle Bin.
 
@@ -95,7 +106,7 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 
 ### Review state (`core/dedupe/review.py`)
 
-`ReviewSession` owns all review state and has no Qt, so `tests/test_review.py` covers it: `images` (hashes from the last scan), `_scene_pairs`, `groups` (derived), `marked` (paths currently marked for removal), and `_overrides` (the user's explicit keep/remove choices). `regroup()` rebuilds `groups` and recomputes `marked` from keeper defaults plus `_overrides`, which is how user choices survive a threshold change. `regroup()` and `set_removed()` guarantee no group ends up fully marked. With `use_ai` off, `regroup()` strips `analysis` and ignores scene pairs, so grouping and ranking are exactly the hash-only behaviour. `load()` and `forget()` leave `groups` and `marked` as they were until the next `regroup()`.
+`ReviewSession` owns all review state and has no Qt, so `tests/test_review.py` covers it: `images` (hashes from the last scan), `_scene_pairs`, `_burst_pairs`, `groups` and `blurry` (derived), `marked` (paths currently marked for removal), and `_overrides` (the user's explicit keep/remove choices). `regroup()` rebuilds `groups` and recomputes `marked` from keeper defaults plus `_overrides`, which is how user choices survive a threshold change. `regroup()` and `set_removed()` guarantee no group ends up fully marked. With `use_ai` off, `regroup()` strips `analysis` and ignores scene pairs, so grouping and ranking are exactly the hash-only behaviour. `load()` and `forget()` leave `groups` and `marked` as they were until the next `regroup()`.
 
 ### UI (`ui/`)
 
@@ -106,7 +117,8 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 - `folder_picker.py`: the folder list and its buttons.
 - `scan_settings.py`: threshold, AI checkbox and scene similarity, using `ui/common/widgets.py`'s `LabeledSlider`, which updates its label during a drag but only reports the new value on release.
 - `scan_progress.py` and `summary_bar.py`: the progress bar, and the bottom bar with the totals, the "Watermark kept photos…" shortcut and the Recycle Bin button.
-- `group_list.py`, `group_view.py` and `image_card.py`: the groups on the left, the selected group on the right, and one image in it.
+- `group_list.py`, `group_view.py` and `image_card.py`: the groups on the left (`session.listed`), the selected group on the right, and one image in it.
+- `compare_dialog.py`: **Compare closely…** opens a modal `CompareDialog` of the group; zooming or panning one `ZoomView` moves the others to the same spot in fractions of the photo. It uses its own `ThumbnailLoader` at `COMPARE_SIZE`, so the large previews are dropped when it closes. Its Remove boxes emit the same `remove_toggled` as the cards, and `tab._on_remove_toggled` sets both back from `session.marked`, so the keep-one rule applies.
 
 `WatermarkTab` (`ui/watermark/tab.py`) owns its image list (lazy thumbnails, drag & drop), output folder and Export/Cancel; `panel.py` is the settings form and live preview, with `anchor_picker.py`'s 3 × 3 position grid for each mark.
 

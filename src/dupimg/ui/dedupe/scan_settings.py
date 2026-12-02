@@ -1,4 +1,4 @@
-"""Matching settings: similarity tolerance, the AI switch and same-scene similarity."""
+"""Matching settings: similarity tolerance, burst shots, the AI switch and same-scene similarity."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 
 from ...core import ai
+from ...core.dedupe.bursts import BURST_GAP
 from ...core.dedupe.grouping import DEFAULT_SCENE_SIMILARITY, DEFAULT_THRESHOLD, MAX_THRESHOLD
 from ..common.widgets import LabeledSlider
 
@@ -30,24 +31,38 @@ class ScanSettings(QWidget):
             "80 = loosest, 99 = strictest.",
         )
         self._scene.setVisible(False)
+        self._bursts_box = QCheckBox("Group burst shots")
+        self._bursts_box.setChecked(True)
+        self._bursts_box.setToolTip(
+            f"Also group photos taken up to {BURST_GAP:.0f} seconds apart that show the same view,\n"
+            "even when slightly reframed or zoomed. Every shot is kept unless you mark it."
+        )
         self._ai_box = self._make_ai_box()
 
         self._threshold.value_changed.connect(self.sliders_changed)
+        self._bursts_box.toggled.connect(self.sliders_changed)
         self._scene.value_changed.connect(self.sliders_changed)
         self._ai_box.toggled.connect(self._on_ai_toggled)
 
+        hash_column = QVBoxLayout()
+        hash_column.addWidget(self._threshold)
+        hash_column.addWidget(self._bursts_box)
         ai_column = QVBoxLayout()
         ai_column.addWidget(self._ai_box)
         ai_column.addWidget(self._scene)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._threshold)
+        layout.addLayout(hash_column)
         layout.addSpacing(16)
         layout.addLayout(ai_column)
 
     @property
     def threshold(self) -> int:
         return self._threshold.value()
+
+    @property
+    def use_bursts(self) -> bool:
+        return self._bursts_box.isChecked()
 
     @property
     def use_ai(self) -> bool:
@@ -59,6 +74,7 @@ class ScanSettings(QWidget):
 
     def set_scanning(self, scanning: bool) -> None:
         self._threshold.set_slider_enabled(not scanning)
+        self._bursts_box.setEnabled(not scanning)
         self._ai_box.setEnabled(not scanning and ai.installed())
         self._scene.set_slider_enabled(not scanning)
 
