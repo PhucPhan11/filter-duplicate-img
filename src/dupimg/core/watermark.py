@@ -31,21 +31,40 @@ _KEPT_MODES = {"RGB", "RGBA", "CMYK", "L", "LA"}
 
 @dataclass(frozen=True, slots=True)
 class WatermarkSettings:
+    # Logo watermark. Sizes and margins are fractions of the photo's shorter side.
+    use_logo: bool = False
     logo_path: str | None = None
-    logo_scale: float = 0.15  # the logo's longer side, as a fraction of the photo's shorter side
+    logo_scale: float = 0.15  # the logo's longer side
+    logo_opacity: float = 0.8
+    logo_anchor: str = "bottom-right"
+    logo_margin: float = 0.02  # gap to the photo's edge
+    # Text watermark.
+    use_text: bool = True
     text: str = ""
-    text_size: float = 0.035  # text height, as a fraction of the photo's shorter side
+    text_size: float = 0.035  # text height
     text_color: str = "#ffffff"
-    opacity: float = 0.8
-    anchor: str = "bottom-right"
-    margin: float = 0.02  # gap to the photo's edge, as a fraction of its shorter side
+    text_opacity: float = 0.8
+    text_anchor: str = "bottom-right"
+    text_margin: float = 0.02
+    # The copies.
     jpeg_quality: int = 92
     name_template: str = "{name}"  # names of the copies; see NAME_TOKENS
     sequence_start: int = 1  # the number {n} gives the first file
 
     @property
-    def is_empty(self) -> bool:
-        return not self.logo_path and not self.text.strip()
+    def draws_logo(self) -> bool:
+        return self.use_logo and bool(self.logo_path)
+
+
+def settings_problem(settings: WatermarkSettings) -> str:
+    """Why these settings would not mark anything as asked, or "" if they are fine."""
+    if not settings.use_logo and not settings.use_text:
+        return "Tick Logo watermark or Text watermark."
+    if settings.use_logo and not settings.logo_path:
+        return "Choose a logo file."
+    if settings.use_text and not settings.text.strip():
+        return "Type the watermark text."
+    return ""
 
 
 @dataclass(slots=True)
@@ -71,53 +90,79 @@ def load_logo(path: str | Path) -> Image.Image:
         return logo.convert("RGBA")
 
 
-def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image.Image | None = None) -> Image.Image:
-    """Return a copy of `image` with the logo above the text, placed at the settings' anchor.
+@dataclass(slots=True)
+class _Mark:
+    layer: Image.Image  # RGBA, already at its final size and opacity
+    anchor: str
+    margin: int
 
-    Sizes are relative to the photo, so the mark looks the same on small and large photos.
-    """
-    width, height = image.size
-    short = min(width, height)
-    text = settings.text.strip()
-    items: list[tuple[Image.Image | str, int, int]] = []
-    if logo is not None:
+
+def _marks(size: tuple[int, int], settings: WatermarkSettings, logo: Image.Image | None) -> list[_Mark]:
+    """The logo and the text as separate layers, in drawing order (logo first)."""
+    short = min(size)
+    marks = []
+    if settings.use_logo and logo is not None:
         longest = max(1, round(settings.logo_scale * short))
         ratio = longest / max(logo.size)
-        size = (max(1, round(logo.width * ratio)), max(1, round(logo.height * ratio)))
-        items.append((logo.resize(size, Image.Resampling.LANCZOS), *size))
-    if text:
+        layer = logo.resize(
+            (max(1, round(logo.width * ratio)), max(1, round(logo.height * ratio))), Image.Resampling.LANCZOS
+        )
+        marks.append(_Mark(_faded(layer, settings.logo_opacity), settings.logo_anchor, round(settings.logo_margin * short)))
+    text = settings.text.strip()
+    if settings.use_text and text:
         font = _font(max(6, round(settings.text_size * short)))
         left, top, right, bottom = font.getbbox(text)
-        items.append((text, right - left, bottom - top))
-    if not items:
+        layer = Image.new("RGBA", (max(1, right - left), max(1, bottom - top)), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).text((-left, -top), text, font=font, fill=settings.text_color)
+        marks.append(_Mark(_faded(layer, settings.text_opacity), settings.text_anchor, round(settings.text_margin * short)))
+    return marks
+
+
+def _faded(layer: Image.Image, opacity: float) -> Image.Image:
+    alpha = max(0.0, min(1.0, opacity))
+    layer = layer.copy()
+    layer.putalpha(layer.getchannel("A").point(lambda a: round(a * alpha)))
+    return layer
+
+
+def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image.Image | None = None) -> Image.Image:
+    """Return a copy of `image` with the ticked marks, each at its own anchor, margin and opacity.
+
+    Marks that share an anchor are stacked, logo above text, using the first one's margin.
+    Sizes are relative to the photo, so the marks look the same on small and large photos.
+    """
+    marks = _marks(image.size, settings, logo)
+    if not marks:
         return image.copy()
+    width, height = image.size
+    gap = round(0.01 * min(width, height))
+    result = image.convert("RGBA")
+    groups: dict[str, list[_Mark]] = {}
+    for mark in marks:
+        groups.setdefault(mark.anchor if mark.anchor in ANCHORS else "bottom-right", []).append(mark)
+    for anchor, group in groups.items():
+        vertical, horizontal = anchor.split("-")
+        block_w = max(mark.layer.width for mark in group)
+        block_h = sum(mark.layer.height for mark in group) + gap * (len(group) - 1)
+        x0 = _place(horizontal, width, block_w, group[0].margin, ("left", "center"))
+        y = _place(vertical, height, block_h, group[0].margin, ("top", "middle"))
+        for mark in group:
+            x = x0 + _place(horizontal, block_w, mark.layer.width, 0, ("left", "center"))
+            _composite(result, mark.layer, x, y)
+            y += mark.layer.height + gap
 
-    gap = round(0.01 * short)
-    margin = round(settings.margin * short)
-    block_w = max(w for _item, w, _h in items)
-    block_h = sum(h for _item, _w, h in items) + gap * (len(items) - 1)
-    vertical, horizontal = settings.anchor.split("-") if settings.anchor in ANCHORS else ("bottom", "right")
-    x0 = _place(horizontal, width, block_w, margin, ("left", "center"))
-    y = _place(vertical, height, block_h, margin, ("top", "middle"))
-
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    for item, w, h in items:
-        x = _place(horizontal, block_w, w, 0, ("left", "center")) + x0
-        if isinstance(item, Image.Image):
-            overlay.alpha_composite(item, (x, y))
-        else:
-            left, top, _right, _bottom = font.getbbox(item)
-            draw.text((x - left, y - top), item, font=font, fill=settings.text_color)
-        y += h + gap
-    alpha = max(0.0, min(1.0, settings.opacity))
-    overlay.putalpha(overlay.getchannel("A").point(lambda a: round(a * alpha)))
-
-    result = Image.alpha_composite(image.convert("RGBA"), overlay)
     if image.mode in _KEPT_MODES:
         return result if image.mode == "RGBA" else result.convert(image.mode)
     has_alpha = "A" in image.getbands() or "transparency" in image.info
     return result if has_alpha else result.convert("RGB")
+
+
+def _composite(base: Image.Image, layer: Image.Image, x: int, y: int) -> None:
+    """Blend `layer` onto `base` at (x, y), cutting off whatever falls outside."""
+    left, top = max(0, -x), max(0, -y)
+    right, bottom = min(layer.width, base.width - x), min(layer.height, base.height - y)
+    if right > left and bottom > top:
+        base.alpha_composite(layer.crop((left, top, right, bottom)), (x + left, y + top))
 
 
 def _place(where: str, space: int, size: int, margin: int, before: tuple[str, str]) -> int:
@@ -229,14 +274,14 @@ def export_watermarked(
     A file whose size or mtime differs from `files` (it changed since it was listed) is not exported.
     One failure never stops the rest.
     Raises OSError if `out_dir` cannot be created, or the logo cannot be read,
-    and ValueError if the name template is invalid.
+    and ValueError if the settings or the name template are not usable.
     """
-    if problem := template_problem(settings.name_template):
+    if problem := settings_problem(settings) or template_problem(settings.name_template):
         raise ValueError(problem)
     files = list(files)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    logo = load_logo(settings.logo_path) if settings.logo_path else None
+    logo = load_logo(settings.logo_path) if settings.draws_logo else None
     result = ExportResult()
     highest = settings.sequence_start + len(files) - 1  # sets the width of {n}
     for done, file in enumerate(files):
@@ -307,6 +352,7 @@ def load_settings() -> tuple[WatermarkSettings, Path | None]:
         return WatermarkSettings(), None
     if not isinstance(data, dict):
         return WatermarkSettings(), None
+    data = _upgrade(data)
     settings = WatermarkSettings()
     for spec in fields(WatermarkSettings):
         value, default = data.get(spec.name), getattr(settings, spec.name)
@@ -318,10 +364,27 @@ def load_settings() -> tuple[WatermarkSettings, Path | None]:
             ok = type(value) is type(default)
         if ok:
             settings = replace(settings, **{spec.name: float(value) if isinstance(default, float) else value})
-    if settings.anchor not in ANCHORS:
-        settings = replace(settings, anchor=WatermarkSettings().anchor)
+    for name in ("logo_anchor", "text_anchor"):
+        if getattr(settings, name) not in ANCHORS:
+            settings = replace(settings, **{name: "bottom-right"})
     out_dir = data.get("output_dir")
     return settings, Path(out_dir) if isinstance(out_dir, str) and out_dir else None
+
+
+def _upgrade(data: dict) -> dict:
+    """Read settings saved before the logo and the text had their own placement and switches."""
+    data = dict(data)
+    for old in ("opacity", "anchor", "margin"):
+        if old in data:
+            value = data.pop(old)
+            for mark in ("logo", "text"):
+                data.setdefault(f"{mark}_{old}", value)
+    if "use_logo" not in data:
+        data["use_logo"] = isinstance(data.get("logo_path"), str) and bool(data["logo_path"])
+    if "use_text" not in data:
+        text = data.get("text")
+        data["use_text"] = isinstance(text, str) and bool(text.strip()) or not data["use_logo"]
+    return data
 
 
 def save_settings(settings: WatermarkSettings, out_dir: Path | None) -> None:

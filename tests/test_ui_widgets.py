@@ -1,6 +1,7 @@
 """Each widget on its own, with real Qt widgets and no display."""
 
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -596,20 +597,51 @@ def panel(qtbot, settings=WatermarkSettings()) -> WatermarkPanel:
 
 
 def test_watermark_panel_shows_and_returns_the_settings(qtbot):
-    chosen = WatermarkSettings(text="hi", text_color="#123456", opacity=0.5, anchor="top-left", jpeg_quality=80)
+    chosen = WatermarkSettings(
+        use_logo=True, logo_path="", logo_scale=0.3, logo_opacity=0.6, logo_anchor="top-left", logo_margin=0.05,
+        use_text=False, text="hi", text_size=0.05, text_color="#123456", text_opacity=0.9,
+        text_anchor="bottom-center", text_margin=0.01, jpeg_quality=80,
+    )  # fmt: skip
     shown = panel(qtbot, chosen)
-    assert shown.settings() == chosen
+    assert shown.settings() == replace(chosen, logo_path=None)
+
+
+def test_each_mark_has_its_own_position_opacity_and_margin(qtbot):
+    shown = panel(qtbot, WatermarkSettings(use_logo=True))
     with qtbot.waitSignal(shown.changed):
-        shown._anchors.button(8).click()
-    shown._margin._slider.setValue(5)
-    assert shown.settings().anchor == "bottom-right" and shown.settings().margin == 0.05
+        shown._logo_anchor.button("top-left").click()
+    shown._text_anchor.button("middle-center").click()
+    shown._logo_opacity._slider.setValue(40)
+    shown._text_opacity._slider.setValue(90)
+    shown._logo_margin._slider.setValue(5)
+    shown._text_margin._slider.setValue(0)
+    settings = shown.settings()
+    assert (settings.logo_anchor, settings.text_anchor) == ("top-left", "middle-center")
+    assert (settings.logo_opacity, settings.text_opacity) == (0.4, 0.9)
+    assert (settings.logo_margin, settings.text_margin) == (0.05, 0.0)
 
 
-def test_watermark_panel_needs_a_logo_or_text(qtbot):
-    shown = panel(qtbot)
-    assert shown.problem() == "Choose a logo or type some text."
+def test_ticking_the_sections_chooses_what_is_drawn(qtbot, tmp_path):
+    logo = tmp_path / "logo.png"
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    shown = panel(qtbot, WatermarkSettings(logo_path=str(logo)))
+    assert shown.problem() == "Type the watermark text."  # text is ticked by default
     shown._text_edit.setText("hi")
     assert shown.problem() == ""
+    with qtbot.waitSignal(shown.changed):
+        shown._text_box.setChecked(False)
+    assert shown.problem() == "Tick Logo watermark or Text watermark."
+    shown._logo_box.setChecked(True)
+    assert shown.problem() == "" and shown.settings().use_logo and not shown.settings().use_text
+    assert not shown._text_edit.isEnabled()  # an unticked section is greyed out
+
+
+def test_unticking_a_mark_removes_it_from_the_preview(qtbot, library):
+    shown = panel(qtbot, WatermarkSettings(text="HELLO"))
+    shown.set_preview(library["base"])
+    marked = shown._preview.pixmap().toImage()
+    shown._text_box.setChecked(False)
+    assert shown._preview.pixmap().toImage() != marked
 
 
 def test_watermark_preview_follows_the_settings_and_the_photo(qtbot, library):
@@ -620,7 +652,7 @@ def test_watermark_preview_follows_the_settings_and_the_photo(qtbot, library):
     shown._text_edit.setText("HELLO")
     marked = shown._preview.pixmap().toImage()
     assert marked != blank
-    shown._anchors.button(0).click()
+    shown._text_anchor.button("top-left").click()
     assert shown._preview.pixmap().toImage() != marked
     shown.set_preview(library["broken"])
     assert shown._preview.text() == "No preview"
@@ -630,11 +662,12 @@ def test_watermark_panel_picks_and_clears_a_logo(qtbot, monkeypatch, tmp_path):
     logo = tmp_path / "logo.png"
     Image.new("RGBA", (10, 10), "red").save(logo)
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(logo), ""))
-    shown = panel(qtbot)
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, use_text=False))
+    assert shown.problem() == "Choose a logo file."
     button(shown, "Choose logo…").click()
     assert shown.settings().logo_path == str(logo) and shown.problem() == ""
     button(shown, "Clear").click()
-    assert shown.settings().logo_path is None and shown.problem() != ""
+    assert shown.settings().logo_path is None and shown.problem() == "Choose a logo file."
 
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: ("", ""))
     button(shown, "Choose logo…").click()  # cancelled: nothing changes
@@ -643,8 +676,10 @@ def test_watermark_panel_picks_and_clears_a_logo(qtbot, monkeypatch, tmp_path):
 
 def test_watermark_panel_reports_an_unreadable_logo(qtbot, tmp_path):
     (tmp_path / "logo.png").write_bytes(b"not a png")
-    shown = panel(qtbot, WatermarkSettings(logo_path=str(tmp_path / "logo.png")))
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, logo_path=str(tmp_path / "logo.png"), text="x"))
     assert shown.problem().startswith("The logo can't be read")
+    shown._logo_box.setChecked(False)  # an unticked logo does not matter
+    assert shown.problem() == ""
 
 
 def test_watermark_panel_picks_a_colour(qtbot, monkeypatch):
@@ -764,7 +799,7 @@ def test_export_needs_images_a_mark_and_a_folder(qtbot, tab, library, tmp_path):
     export = tab._export_button
     assert not export.isEnabled() and tab._problem.text() == "Add some images."
     tab.set_images([library["base"]])
-    assert not export.isEnabled() and "logo or type some text" in tab._problem.text()
+    assert not export.isEnabled() and tab._problem.text() == "Type the watermark text."
     tab._panel._text_edit.setText("hi")
     assert not export.isEnabled() and "folder" in tab._problem.text()
     tab._out_edit.setText(str(tmp_path))

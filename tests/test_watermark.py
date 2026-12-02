@@ -45,7 +45,7 @@ def red_box(image: Image.Image) -> tuple[int, int, int, int] | None:
 @pytest.mark.parametrize("anchor", ANCHORS)
 def test_the_logo_lands_at_the_anchor(anchor):
     photo = Image.new("RGB", (1000, 500), "black")
-    settings = WatermarkSettings(anchor=anchor, logo_scale=0.2, margin=0.04, opacity=1.0)
+    settings = WatermarkSettings(use_logo=True, logo_anchor=anchor, logo_scale=0.2, logo_margin=0.04, logo_opacity=1.0)
     box = red_box(apply_watermark(photo, settings, solid_logo()))
     # Logo's longer side is 20% of the shorter side (500) = 100 x 50; margin 4% of 500 = 20.
     assert (box[2] - box[0], box[3] - box[1]) == (100, 50)
@@ -57,19 +57,89 @@ def test_the_logo_lands_at_the_anchor(anchor):
 
 def test_opacity_blends_the_mark_with_the_photo():
     photo = Image.new("RGB", (200, 200), "black")
-    out = apply_watermark(photo, WatermarkSettings(anchor="middle-center", opacity=0.5), solid_logo())
-    assert out.getpixel((100, 100)) == (128, 0, 0)
+    settings = WatermarkSettings(use_logo=True, logo_anchor="middle-center", logo_opacity=0.5)
+    assert apply_watermark(photo, settings, solid_logo()).getpixel((100, 100)) == (128, 0, 0)
 
 
-def test_text_is_drawn_and_sits_under_the_logo():
+def both(**fields) -> WatermarkSettings:
+    """Logo and green text, both fully opaque."""
+    values = {"use_logo": True, "text": "© Test", "text_color": "#00ff00", "logo_opacity": 1.0, "text_opacity": 1.0}
+    return WatermarkSettings(**values | fields)
+
+
+def green_box(image: Image.Image) -> tuple[int, int, int, int] | None:
+    return image.convert("RGB").getchannel("G").point(lambda v: 255 if v > 200 else 0).getbbox()
+
+
+def test_marks_that_share_an_anchor_stack_logo_above_text():
     photo = Image.new("RGB", (800, 600), "black")
-    settings = WatermarkSettings(text="© Test", text_color="#00ff00", anchor="top-left", opacity=1.0)
-    out = apply_watermark(photo, settings, solid_logo())
-    green = out.getchannel("G").point(lambda v: 255 if v > 200 else 0).getbbox()
-    logo = red_box(out)
+    out = apply_watermark(photo, both(logo_anchor="top-left", text_anchor="top-left"), solid_logo())
+    green, logo = green_box(out), red_box(out)
     assert green is not None and logo is not None
     assert green[1] > logo[3]  # text below the logo
     assert green[0] == logo[0]  # both aligned left
+
+
+def test_logo_and_text_each_go_to_their_own_corner():
+    photo = Image.new("RGB", (800, 600), "black")
+    settings = both(logo_anchor="top-left", text_anchor="bottom-right", logo_margin=0.05, text_margin=0.0)
+    out = apply_watermark(photo, settings, solid_logo())
+    logo, green = red_box(out), green_box(out)
+    assert logo[:2] == (30, 30)  # 5% of 600
+    assert green[2] >= 795 and green[3] >= 595  # flush with the bottom-right corner
+    assert green[0] > 400 and green[1] > 300
+
+
+def test_logo_and_text_each_have_their_own_opacity():
+    photo = Image.new("RGB", (800, 600), "black")
+    settings = both(logo_anchor="top-left", text_anchor="bottom-left", logo_opacity=0.5, text_opacity=1.0)
+    out = apply_watermark(photo, settings, Image.new("RGBA", (40, 20), (255, 255, 255, 255)))
+    assert out.getpixel((15, 15)) == (128, 128, 128)  # half-strength white logo
+    assert out.getchannel("G").crop((0, 300, 800, 600)).getextrema()[1] == 255  # full-strength text
+
+
+def test_unticked_marks_are_not_drawn():
+    photo = Image.new("RGB", (400, 300), "black")
+    no_logo = both(use_logo=False, logo_path="logo.png", text_anchor="bottom-right")
+    out = apply_watermark(photo, no_logo, solid_logo())
+    assert red_box(out) is None and green_box(out) is not None
+    no_text = both(use_text=False)
+    out = apply_watermark(photo, no_text, solid_logo())
+    assert red_box(out) is not None and green_box(out) is None
+
+
+def test_text_wider_than_the_photo_is_cut_off_not_an_error():
+    photo = Image.new("RGB", (60, 40), "black")
+    settings = WatermarkSettings(text="a very long watermark text", text_size=0.5, text_anchor="middle-center")
+    assert apply_watermark(photo, settings).size == (60, 40)
+
+
+@pytest.mark.parametrize(
+    ("settings", "problem"),
+    [
+        (WatermarkSettings(use_text=False), "Tick Logo watermark or Text watermark."),
+        (WatermarkSettings(use_logo=True, use_text=False), "Choose a logo file."),
+        (WatermarkSettings(text="  "), "Type the watermark text."),
+        (WatermarkSettings(use_logo=True, logo_path="l.png", use_text=False), ""),
+        (WatermarkSettings(text="hi"), ""),
+    ],
+)
+def test_settings_problems(settings, problem):
+    assert watermark.settings_problem(settings) == problem
+
+
+def test_export_with_nothing_to_draw_stops_before_it_starts(library, tmp_path):
+    with pytest.raises(ValueError, match="Tick Logo watermark"):
+        export_watermarked([scanned(library["base"])], tmp_path / "out", WatermarkSettings(use_text=False))
+    assert not (tmp_path / "out").exists()
+
+
+def test_text_is_drawn_under_the_logo_by_default():
+    photo = Image.new("RGB", (800, 600), "black")
+    out = apply_watermark(photo, both(), solid_logo())
+    green, logo = green_box(out), red_box(out)
+    assert green[1] > logo[3]  # text below the logo
+    assert abs(green[2] - logo[2]) <= 2  # both aligned right (text edges are anti-aliased)
 
 
 def test_nothing_to_draw_leaves_the_photo_as_it_was():
@@ -206,14 +276,16 @@ def test_export_reports_progress_and_can_be_cancelled(library, tmp_path):
 def test_export_uses_the_logo_file(library, tmp_path):
     logo_path = tmp_path / "logo.png"
     solid_logo().save(logo_path)
-    settings = WatermarkSettings(logo_path=str(logo_path), opacity=1.0, anchor="top-left")
+    settings = WatermarkSettings(
+        use_logo=True, use_text=False, logo_path=str(logo_path), logo_opacity=1.0, logo_anchor="top-left"
+    )
     result = export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
     with Image.open(result.written[0][1]) as img:
         assert img.getpixel((15, 15))[:3] == (255, 0, 0)
 
 
 def test_an_unreadable_logo_stops_the_export_before_it_starts(library, tmp_path):
-    settings = WatermarkSettings(logo_path=str(tmp_path / "missing.png"))
+    settings = WatermarkSettings(use_logo=True, use_text=False, logo_path=str(tmp_path / "missing.png"))
     with pytest.raises(OSError):
         export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
 
@@ -245,7 +317,10 @@ def test_collect_images_includes_every_image_under_a_folder(library):
 
 
 def test_settings_round_trip():
-    chosen = WatermarkSettings(logo_path="C:/logo.png", text="© me", opacity=0.5, anchor="top-left")
+    chosen = WatermarkSettings(
+        use_logo=True, logo_path="C:/logo.png", logo_opacity=0.5, logo_anchor="top-left",
+        use_text=False, text="© me", text_opacity=0.9, text_anchor="bottom-center", text_margin=0.05,
+    )  # fmt: skip
     watermark.save_settings(chosen, Path("D:/export"))
     assert watermark.load_settings() == (chosen, Path("D:/export"))
 
@@ -263,11 +338,32 @@ def test_missing_or_corrupt_settings_fall_back_to_defaults():
 def test_invalid_settings_values_are_replaced_one_by_one():
     path = watermark.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"text": 5, "opacity": 1, "anchor": "nowhere", "jpeg_quality": True, "logo_path": 3, "output_dir": ""}
+    data = {
+        "use_logo": "yes", "use_text": True, "text": 5, "logo_opacity": 1, "text_anchor": "nowhere",
+        "jpeg_quality": True, "logo_path": 3, "output_dir": "",
+    }  # fmt: skip
     path.write_text(json.dumps(data))
     settings, out_dir = watermark.load_settings()
-    assert settings == WatermarkSettings(opacity=1.0)
+    assert settings == WatermarkSettings(logo_opacity=1.0)
     assert out_dir is None
+
+
+def test_settings_from_before_separate_marks_still_load():
+    path = watermark.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = {"logo_path": "C:/logo.png", "text": "© me", "opacity": 0.5, "anchor": "top-left", "margin": 0.04}
+    path.write_text(json.dumps(old))
+    settings, _out_dir = watermark.load_settings()
+    assert (settings.use_logo, settings.use_text) == (True, True)
+    assert (settings.logo_opacity, settings.text_opacity) == (0.5, 0.5)
+    assert (settings.logo_anchor, settings.text_anchor) == ("top-left", "top-left")
+    assert (settings.logo_margin, settings.text_margin) == (0.04, 0.04)
+
+    path.write_text(json.dumps({"logo_path": "C:/logo.png", "text": ""}))  # a logo only
+    assert watermark.load_settings()[0].use_text is False
+    path.write_text(json.dumps({"logo_path": None, "text": ""}))  # nothing chosen yet
+    settings = watermark.load_settings()[0]
+    assert (settings.use_logo, settings.use_text) == (False, True)
 
 
 def test_text_is_drawn_even_without_arial(monkeypatch):
@@ -281,7 +377,7 @@ def test_text_is_drawn_even_without_arial(monkeypatch):
     monkeypatch.setattr(watermark.ImageFont, "truetype", no_arial)
     watermark._font.cache_clear()
     try:
-        out = apply_watermark(Image.new("RGB", (400, 300), "black"), WatermarkSettings(text="hi", opacity=1.0))
+        out = apply_watermark(Image.new("RGB", (400, 300), "black"), WatermarkSettings(text="hi", text_opacity=1.0))
     finally:
         watermark._font.cache_clear()
     assert out.getbbox() is not None
