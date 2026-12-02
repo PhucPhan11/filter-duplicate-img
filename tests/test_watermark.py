@@ -172,6 +172,36 @@ def test_load_full_refuses_animations(tmp_path):
         load_full(path)
 
 
+def make_camera_mpo(path, size=(600, 400)):
+    """A multi-picture JPEG as many cameras write it: the photo plus a small preview frame."""
+    exif = Image.Exif()
+    exif[0x0110] = "Camera"  # Model
+    make_picture(7, size).save(
+        path, "MPO", save_all=True, append_images=[make_picture(8, (160, 120))], exif=exif.tobytes()
+    )
+    with Image.open(path) as img:
+        assert (img.format, img.n_frames) == ("MPO", 2)
+
+
+def test_load_full_reads_the_main_image_of_a_multi_picture_jpeg(tmp_path):
+    path = tmp_path / "DSC0001.JPG"
+    make_camera_mpo(path)
+    full = load_full(path)
+    assert (full.format, full.image.size) == ("JPEG", (600, 400))
+    exif = Image.Exif()
+    exif.load(full.exif)
+    assert exif[0x0110] == "Camera"
+
+
+def test_export_writes_multi_picture_jpegs_as_jpeg(tmp_path):
+    source = tmp_path / "DSC0001.JPG"
+    make_camera_mpo(source)
+    result = export_watermarked([scanned(source)], tmp_path / "out", WatermarkSettings(text="x"))
+    assert result.failed == []
+    with Image.open(result.written[0][1]) as img:
+        assert (img.format, img.size) == ("JPEG", (600, 400))
+
+
 def test_load_full_develops_raw_files_as_jpeg(tmp_path, monkeypatch):
     developed = make_picture(4, (300, 200))
 

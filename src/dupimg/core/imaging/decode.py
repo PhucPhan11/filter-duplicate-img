@@ -114,15 +114,20 @@ def load_full(path: str | Path) -> FullImage:
 
     Unlike `load_upright`, nothing is shrunk. Camera RAW files are developed
     from the sensor data and come back as JPEG, since RAW cannot be written.
+    A multi-picture JPEG (MPO) comes back as its main photo, to save as JPEG.
     """
     path = Path(path)
     if path.suffix.lower() in RAW_EXTENSIONS:
         with rawpy.imread(str(path)) as raw:
             return FullImage(Image.fromarray(raw.postprocess(use_camera_wb=True)), "JPEG", None, None)
     with Image.open(path) as img:
-        if getattr(img, "n_frames", 1) > 1:
-            raise UnsupportedForExport("animated images are not exported")
         source_format = img.format
+        if source_format == "MPO":
+            # A camera JPEG with extra pictures (usually a small preview) after
+            # the photo. The open frame is the photo; save it as a plain JPEG.
+            source_format = "JPEG"
+        elif getattr(img, "n_frames", 1) > 1:
+            raise UnsupportedForExport("animated images are not exported")
         icc = img.info.get("icc_profile")
         taken_at = _taken_at(img.getexif())
         upright = ImageOps.exif_transpose(img)
