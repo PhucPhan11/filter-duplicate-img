@@ -1,4 +1,4 @@
-"""Main window: choose folders, scan, review groups, send rejects to the Recycle Bin, export keepers."""
+"""Main window: a duplicate-finding tab (scan, review, Recycle Bin) and a watermark tab."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QPushButton, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget
 
 from ..core.actions import remove_from_groups
 from ..core.ai import models
@@ -16,10 +16,8 @@ from ..core.grouping import DuplicateGroup
 from ..core.pipeline import ScanResult
 from ..core.review import ReviewSession
 from ..core.scanner import Skipped
-from ..core.watermark import ExportResult, load_settings, save_settings
 from ..util import plural
 from . import dialogs
-from .export_worker import ExportWorker
 from .folder_picker import FolderPicker
 from .group_list import GroupList
 from .group_view import GroupView
@@ -27,6 +25,7 @@ from .scan_progress import ScanProgress
 from .scan_settings import ScanSettings
 from .summary_bar import SummaryBar
 from .thumbnails import ThumbnailLoader
+from .watermark_tab import WatermarkTab
 from .worker import ScanWorker
 
 
@@ -50,7 +49,6 @@ class MainWindow(QMainWindow):
         self._session = ReviewSession()
         self._skipped: Skipped = []
         self._worker: ScanWorker | None = None
-        self._export_worker: ExportWorker | None = None
         self._loader = ThumbnailLoader(self)
 
         self._create_widgets()
@@ -70,6 +68,8 @@ class MainWindow(QMainWindow):
         self._group_list = GroupList(self._loader)
         self._group_view = GroupView(self._loader)
         self._summary = SummaryBar()
+        self._watermark = WatermarkTab(self._loader)
+        self._tabs = QTabWidget()
 
     def _connect_signals(self) -> None:
         self._settings.sliders_changed.connect(self._on_sliders_changed)
@@ -80,7 +80,8 @@ class MainWindow(QMainWindow):
         self._group_view.keep_all_requested.connect(self._keep_all_in_current_group)
         self._summary.skipped_clicked.connect(lambda: dialogs.show_skipped(self, self._skipped))
         self._summary.trash_clicked.connect(self._move_to_recycle_bin)
-        self._summary.export_clicked.connect(self._export_kept)
+        self._summary.watermark_clicked.connect(self._watermark_kept)
+        self._watermark.status.connect(self.statusBar().showMessage)
 
     def _lay_out_widgets(self) -> None:
         top = QHBoxLayout()
@@ -95,21 +96,19 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self._group_view)
         splitter.setStretchFactor(1, 1)
 
-        central = QWidget()
-        layout = QVBoxLayout(central)
+        duplicates = QWidget()
+        layout = QVBoxLayout(duplicates)
         layout.addLayout(top)
         layout.addWidget(self._progress)
         layout.addWidget(splitter, 1)
         layout.addWidget(self._summary)
-        self.setCentralWidget(central)
+        self._tabs.addTab(duplicates, "Find duplicates")
+        self._tabs.addTab(self._watermark, "Watermark")
+        self.setCentralWidget(self._tabs)
 
     # --- scanning ---------------------------------------------------------
 
     def _scan_or_cancel(self) -> None:
-        if self._export_worker:
-            self._export_worker.cancel()
-            self._scan_button.setEnabled(False)
-            return
         if self._worker:
             self._worker.cancel()
             self._scan_button.setEnabled(False)
@@ -135,8 +134,8 @@ class MainWindow(QMainWindow):
         self._set_scanning(True)  # after setting the worker, which is what blocks removal
         worker.start()
 
-    def _set_scanning(self, scanning: bool, label: str = "Cancel") -> None:
-        self._scan_button.setText(label if scanning else "Scan")
+    def _set_scanning(self, scanning: bool) -> None:
+        self._scan_button.setText("Cancel" if scanning else "Scan")
         self._scan_button.setEnabled(True)
         self._progress.set_scanning(scanning)
         self._settings.set_scanning(scanning)
@@ -227,8 +226,7 @@ class MainWindow(QMainWindow):
         self._update_totals()
 
     def _update_totals(self) -> None:
-        busy = self._worker is not None or self._export_worker is not None
-        self._summary.show_totals(self._session, can_remove=not busy)
+        self._summary.show_totals(self._session, can_remove=self._worker is None)
 
     # --- removal ----------------------------------------------------------
 
@@ -249,46 +247,17 @@ class MainWindow(QMainWindow):
         if result.failed:
             dialogs.show_failed_removals(self, result)
 
-    # --- export -----------------------------------------------------------
+    # --- watermark ----------------------------------------------------------
 
-    def _export_kept(self) -> None:
-        kept = self._session.kept()
-        if not kept:
-            return
-        current = self._current_group()
-        preview = current.keeper.file.path if current else kept[0].file.path
-        settings, out_dir = load_settings()
-        chosen = dialogs.ask_watermark_export(self, preview, settings, out_dir)
-        if chosen is None:
-            return
-        settings, out_dir = chosen
-        save_settings(settings, out_dir)
-
-        worker = ExportWorker(kept, out_dir, settings, self)
-        worker.progress.connect(lambda done, total: self._progress.show_progress("exporting", done, total))
-        worker.done.connect(self._on_export_done)
-        worker.failed.connect(lambda message: dialogs.show_export_error(self, message))
-        worker.finished.connect(self._on_export_finished)
-        self._export_worker = worker
-        self._set_scanning(True, "Cancel export")  # after setting the worker, which blocks scans and removal
-        worker.start()
-
-    def _on_export_done(self, result: ExportResult) -> None:
-        out_dir = self._export_worker.out_dir
-        message = f"Exported {plural(len(result.written), 'photo')} to {out_dir}."
-        self.statusBar().showMessage(("Export cancelled. " if result.cancelled else "") + message)
-        if result.failed:
-            dialogs.show_failed_exports(self, result)
-
-    def _on_export_finished(self) -> None:
-        self._export_worker.deleteLater()
-        self._export_worker = None
-        self._set_scanning(False)
+    def _watermark_kept(self) -> None:
+        """Open the photos kept after the review in the Watermark tab."""
+        self._watermark.set_images(image.file.path for image in self._session.kept())
+        self._tabs.setCurrentWidget(self._watermark)
 
     def closeEvent(self, event) -> None:
-        for worker in (self._worker, self._export_worker):
-            if worker:
-                worker.cancel()
-                worker.wait()
+        if self._worker:
+            self._worker.cancel()
+            self._worker.wait()
+        self._watermark.shutdown()
         self._loader.shutdown()
         super().closeEvent(event)

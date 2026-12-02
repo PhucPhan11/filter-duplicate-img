@@ -12,8 +12,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from .actions import _problem
-from .hashing import HashedImage, load_full
-from .scanner import RAW_EXTENSIONS
+from .hashing import load_full
+from .scanner import IMAGE_EXTENSIONS, RAW_EXTENSIONS, ImageFile, Skipped, scan
 
 ANCHORS = (
     "top-left", "top-center", "top-right",
@@ -139,8 +139,8 @@ def _target(out_dir: Path, source: Path) -> Path:
     return candidate
 
 
-def _export_one(image: HashedImage, out_dir: Path, settings: WatermarkSettings, logo: Image.Image | None) -> Path:
-    full = load_full(image.file.path)
+def _export_one(file: ImageFile, out_dir: Path, settings: WatermarkSettings, logo: Image.Image | None) -> Path:
+    full = load_full(file.path)
     marked = apply_watermark(full.image, settings, logo)
     options: dict = {"format": full.format}
     if full.exif:
@@ -149,7 +149,7 @@ def _export_one(image: HashedImage, out_dir: Path, settings: WatermarkSettings, 
         options["icc_profile"] = full.icc
     if full.format in _QUALITY_FORMATS:
         options["quality"] = settings.jpeg_quality
-    target = _target(out_dir, image.file.path)
+    target = _target(out_dir, file.path)
     try:
         with target.open("xb") as handle:  # "x": never replace a file, even one created a moment ago
             marked.save(handle, **options)
@@ -160,7 +160,7 @@ def _export_one(image: HashedImage, out_dir: Path, settings: WatermarkSettings, 
 
 
 def export_watermarked(
-    images: Iterable[HashedImage],
+    files: Iterable[ImageFile],
     out_dir: str | Path,
     settings: WatermarkSettings,
     progress: Callable[[int, int], None] | None = None,
@@ -169,32 +169,63 @@ def export_watermarked(
     """Write a watermarked copy of each image to `out_dir`, keeping its format and size.
 
     Existing files are never overwritten: a name already taken gets " (2)", " (3)"…
-    A file that changed since the scan is not exported. One failure never stops the rest.
+    A file whose size or mtime differs from `files` (it changed since it was listed) is not exported. One failure never stops the rest.
     Raises OSError if `out_dir` cannot be created, or the logo cannot be read.
     """
-    images = list(images)
+    files = list(files)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     logo = load_logo(settings.logo_path) if settings.logo_path else None
     result = ExportResult()
-    for done, image in enumerate(images):
+    for done, file in enumerate(files):
         if cancelled and cancelled():
             result.cancelled = True
             break
         if progress:
-            progress(done, len(images))
-        path = image.file.path
-        if problem := _problem(image.file):
+            progress(done, len(files))
+        path = file.path
+        if problem := _problem(file):
             result.failed.append((path, problem))
             continue
         try:
-            result.written.append((path, _export_one(image, out_dir, settings, logo)))
+            result.written.append((path, _export_one(file, out_dir, settings, logo)))
         except Exception as exc:  # one unreadable or unwritable photo must not stop the export
             result.failed.append((path, f"{type(exc).__name__}: {exc}"))
     else:
         if progress:
-            progress(len(images), len(images))
+            progress(len(files), len(files))
     return result
+
+
+def collect_images(paths: Iterable[str | Path]) -> tuple[list[ImageFile], Skipped]:
+    """The image files in `paths`, as they are now: folders are searched with their subfolders.
+
+    Order is kept and each file appears once. Paths that are not images, or cannot be read, are skipped.
+    """
+    found: list[ImageFile] = []
+    skipped: Skipped = []
+    seen: set[str] = set()
+
+    def add(file: ImageFile) -> None:
+        key = os.path.normcase(file.path.resolve())
+        if key not in seen:
+            seen.add(key)
+            found.append(file)
+
+    for path in map(Path, paths):
+        if path.is_dir():
+            for file in scan([path], skipped):
+                add(file)
+        elif path.suffix.lower() not in IMAGE_EXTENSIONS:
+            skipped.append((path, "not an image file"))
+        else:
+            try:
+                stat = path.stat()
+            except OSError as exc:
+                skipped.append((path, exc.strerror or str(exc)))
+                continue
+            add(ImageFile(path, stat.st_size, stat.st_mtime_ns))
+    return found, skipped
 
 
 # --- remembered settings ---------------------------------------------------

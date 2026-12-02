@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from ..core.hashing import HashedImage
+from ..core.scanner import ImageFile
 from ..core.watermark import WatermarkSettings, export_watermarked
 
 
@@ -17,10 +17,10 @@ class ExportWorker(QThread):
     failed = Signal(str)
 
     def __init__(
-        self, images: list[HashedImage], out_dir: Path, settings: WatermarkSettings, parent=None
+        self, files: list[ImageFile], out_dir: Path, settings: WatermarkSettings, parent=None
     ) -> None:
         super().__init__(parent)
-        self._images = images
+        self._files = files
         self.out_dir = out_dir
         self._settings = settings
         self._cancel = False
@@ -38,7 +38,7 @@ class ExportWorker(QThread):
     def run(self) -> None:
         try:
             result = export_watermarked(
-                self._images, self.out_dir, self._settings, self._report, lambda: self._cancel
+                self._files, self.out_dir, self._settings, self._report, lambda: self._cancel
             )
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")

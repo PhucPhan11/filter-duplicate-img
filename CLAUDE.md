@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`dupimg`: a Windows desktop app (Python, PySide6) that finds exact and near-duplicate images, shows each group side by side, and sends the files the user rejects to the Recycle Bin. It can also export watermarked copies (logo and/or text) of the files the user keeps.
+`dupimg`: a Windows desktop app (Python, PySide6) that finds exact and near-duplicate images, shows each group side by side, and sends the files the user rejects to the Recycle Bin. A second tab stamps a logo and/or text on any images the user picks and exports the copies.
 
 ## Commands
 
@@ -70,11 +70,11 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 
 ### Watermark export (`core/watermark.py`)
 
-`ReviewSession.kept()` (every scanned image not in `marked`, grouped or not) → `watermark.export_watermarked(images, out_dir, WatermarkSettings)` → `ExportResult(written, failed, cancelled)`.
+`watermark.collect_images(paths)` (files, plus every image under folders, via `scanner.scan`) → `list[ImageFile]` → `watermark.export_watermarked(files, out_dir, WatermarkSettings)` → `ExportResult(written, failed, cancelled)`. The Watermark tab calls `collect_images` when Export is pressed, so the size/mtime snapshot is taken then. It is independent of scanning; `ReviewSession.kept()` (every scanned image not in `marked`) only feeds the "Watermark kept photos…" shortcut.
 
 - **Export decodes with `hashing.load_full`, never `load_upright`**: `load_upright` shrinks JPEGs with `draft` and drops EXIF/ICC. `load_full` returns the full-size upright image with EXIF (Orientation removed, as the pixels are now upright), the ICC profile and the format to save as. RAW is developed with `rawpy.postprocess` and saved as JPEG; animations raise `UnsupportedForExport`.
 - **Originals are never written, and no existing file is overwritten**: the target name gets ` (2)`, ` (3)`… and is opened with mode `"x"`; a partial file is deleted if saving fails. A file whose size or mtime changed since the scan is skipped (`actions._problem`), and one failure never stops the batch. An unreadable logo or output folder raises before any file is written.
-- `apply_watermark` sizes the logo, text and margin as fractions of the photo's shorter side, so the dialog's small preview matches the full-size export.
+- `apply_watermark` sizes the logo, text and margin as fractions of the photo's shorter side, so the panel's small preview matches the full-size export.
 - Settings and the last output folder are saved as JSON at `%LOCALAPPDATA%\dupimg\watermark.json`; invalid values fall back to defaults one field at a time.
 
 ### Review state (`core/review.py`)
@@ -83,24 +83,24 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 
 ### UI (`ui/`)
 
-`MainWindow` connects the widgets to the `ReviewSession` and runs scans. `_regroup()` notes the selected group before it calls `ReviewSession.regroup()`, and updates `GroupList` only afterwards, because changing the list can already show a group. The other widgets do not know about each other:
+`MainWindow` is a `QTabWidget`: "Find duplicates" (the widgets below, connected to the `ReviewSession`; it runs scans) and "Watermark" (`WatermarkTab`, which owns its image list, settings and export, and only reports status messages through its `status` signal). `_regroup()` notes the selected group before it calls `ReviewSession.regroup()`, and updates `GroupList` only afterwards, because changing the list can already show a group. The other widgets do not know about each other:
 
 - `folder_picker.py`: the folder list and its buttons.
 - `scan_settings.py`: threshold, AI checkbox and scene similarity. `LabeledSlider` updates its label during a drag but only reports the new value on release.
-- `scan_progress.py` and `summary_bar.py`: the progress bar, and the bottom bar with the totals, the export button and the Recycle Bin button.
-- `watermark_dialog.py`: the watermark settings and output folder, with a live preview; opened through `dialogs.ask_watermark_export`.
+- `scan_progress.py` and `summary_bar.py`: the progress bar, and the bottom bar with the totals, the "Watermark kept photos…" shortcut and the Recycle Bin button.
+- `watermark_tab.py` (image list with lazy thumbnails, drag & drop, output folder, Export/Cancel) and `watermark_panel.py` (the settings form and live preview).
 - `group_list.py`, `group_view.py` and `image_card.py`: the groups on the left, the selected group on the right, and one image in it.
 - `dialogs.py`: every message box. Replace its functions to drive the window in a script.
 
 Background work:
 
 - `ui/worker.py` `ScanWorker` (QThread) runs `run_scan` and opens the `HashCache` inside the thread, since SQLite connections are thread-bound.
-- `ui/export_worker.py` `ExportWorker` (QThread) runs `export_watermarked`. While either worker runs, Scan, Export and removal are blocked, and the Scan button cancels it.
+- `ui/export_worker.py` `ExportWorker` (QThread) runs `export_watermarked` for the Watermark tab; while it runs, the tab is locked and its Export button cancels it. Scanning on the other tab is not blocked.
 - `ui/thumbnails.py` `ThumbnailLoader.get(path, size)` returns a pixmap if cached, otherwise `None` and later emits `loaded(path, size)`; a null pixmap means the image could not be decoded. `clear()` runs after every scan because files may have changed; results that were still being decoded are recognised by their generation and ignored. `GroupList` only requests icons for rows currently on screen.
 
 ### Tests
 
-- `tests/conftest.py` protects this computer in every test: temporary `LOCALAPPDATA`, and a failure on any real Recycle Bin or network use. UI tests also use `no_desktop`, which fails on an unexpected dialog (including the file, colour and watermark dialogs), Explorer or opened file. Replace only what a test needs. The `real_models` fixture reads the models already downloaded.
+- `tests/conftest.py` protects this computer in every test: temporary `LOCALAPPDATA`, and a failure on any real Recycle Bin or network use. UI tests also use `no_desktop`, which fails on an unexpected dialog (including the file and colour dialogs), Explorer or opened file. Replace only what a test needs. The `real_models` fixture reads the models already downloaded.
 - `test_ui_widgets.py` and `test_ui_window.py` use real Qt widgets offscreen. `pytest-qt` fails a test when Qt code raises an error. Wait with `qtbot.waitUntil` / `waitSignal`, not sleeps.
 - `test_keeper.py`, `test_models.py`, `test_cli.py` and the UI tests do not need the AI packages; `test_ai.py` is skipped without them.
 - Coverage is a check, not the goal: test results users depend on, and write a failing test before fixing a bug. Do not add coverage exclusions or weaken a correct test.

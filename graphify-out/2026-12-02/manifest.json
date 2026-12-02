@@ -234,15 +234,15 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796173801.784979,
-    "seen": 1796181002.9850235,
-    "ast_hash": "aa01fd03bd180fb1000db5a589feabbe",
+    "mtime": 1796181121.0398257,
+    "seen": 1796181184.8270602,
+    "ast_hash": "1b71b7d458db5fe26e398234214c7edd",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1796173801.784979,
-    "seen": 1796181002.9850261,
-    "ast_hash": "2131658702e98c27bf860742528a271e",
+    "mtime": 1796181121.0372736,
+    "seen": 1796181184.827063,
+    "ast_hash": "2a38f6364d9c868a15aa934340661913",
     "semantic_hash": ""
   },
   ".claude/settings.json": {
@@ -294,15 +294,15 @@
     "semantic_hash": ""
   },
   "src/dupimg/ui/watermark_dialog.py": {
-    "mtime": 1796180581.4309232,
-    "seen": 1796181002.9849896,
-    "ast_hash": "4af61a83e94c0c48e07ad26370d63920",
+    "mtime": 1796181096.6636124,
+    "seen": 1796181184.8270175,
+    "ast_hash": "5671c85562a838ea29faaec561aa27b3",
     "semantic_hash": ""
   },
   "tests/test_watermark.py": {
-    "mtime": 1796180977.383516,
-    "seen": 1796181002.9850206,
-    "ast_hash": "a35d38bf520129c239cf333bc8f9135a",
+    "mtime": 1796181024.351938,
+    "seen": 1796181184.8270566,
+    "ast_hash": "a7ab294f93c75ec64d16dcdaf22c6106",
     "semantic_hash": ""
   }
 }

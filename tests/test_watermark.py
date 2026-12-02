@@ -7,16 +7,16 @@ from PIL import Image, ImageChops, ImageCms
 
 from conftest import make_picture
 from dupimg.core import hashing, watermark
-from dupimg.core.hashing import HashedImage, UnsupportedForExport, load_full
+from dupimg.core.hashing import UnsupportedForExport, load_full
 from dupimg.core.scanner import ImageFile
-from dupimg.core.watermark import ANCHORS, WatermarkSettings, apply_watermark, export_watermarked
+from dupimg.core.watermark import ANCHORS, WatermarkSettings, apply_watermark, collect_images, export_watermarked
 
 RED = (255, 0, 0, 255)
 
 
-def scanned(path: Path) -> HashedImage:
+def scanned(path: Path) -> ImageFile:
     stat = path.stat()
-    return HashedImage(ImageFile(path, stat.st_size, stat.st_mtime_ns), None, 0, 0, 0)
+    return ImageFile(path, stat.st_size, stat.st_mtime_ns)
 
 
 def solid_logo(size=(40, 20)) -> Image.Image:
@@ -158,7 +158,7 @@ def test_export_keeps_the_colour_profile(tmp_path):
 
 def test_changed_and_broken_files_fail_without_stopping_the_rest(library, tmp_path):
     changed = scanned(library["other"])
-    os.utime(library["other"], ns=(0, changed.file.mtime_ns + 10**9))
+    os.utime(library["other"], ns=(0, changed.mtime_ns + 10**9))
     images = [changed, scanned(library["broken"]), scanned(library["base"])]
     result = export_watermarked(images, tmp_path / "out", WatermarkSettings(text="x"))
 
@@ -207,6 +207,29 @@ def test_an_unreadable_logo_stops_the_export_before_it_starts(library, tmp_path)
     settings = WatermarkSettings(logo_path=str(tmp_path / "missing.png"))
     with pytest.raises(OSError):
         export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+
+
+def test_collect_images_searches_folders_keeps_order_and_skips_the_rest(library, tmp_path):
+    paths = [
+        library["other"],
+        library["root"] / "sub",  # copy.png and rotated.jpg
+        library["text"],
+        tmp_path / "missing.jpg",
+        library["copy"],  # already found in sub
+    ]
+    found, skipped = collect_images(paths)
+    assert [file.path.name for file in found] == ["other.png", *sorted(p.name for p in (library["root"] / "sub").iterdir())]
+    assert found[0] == scanned(library["other"])
+    assert [(path.name, reason) for path, reason in skipped][0] == ("notes.txt", "not an image file")
+    assert skipped[1][0] == tmp_path / "missing.jpg"
+
+
+def test_collect_images_includes_every_image_under_a_folder(library):
+    found, skipped = collect_images([str(library["root"])])
+    assert {file.path.name for file in found} == {
+        "base.png", "copy.png", "resized.png", "recompressed.jpg", "rotated.jpg", "other.png", "broken.jpg"
+    }  # fmt: skip
+    assert skipped == []
 
 
 # --- remembered settings -----------------------------------------------------

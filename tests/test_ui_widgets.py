@@ -20,6 +20,7 @@ from dupimg.core.hashing import HashedImage
 from dupimg.core.pipeline import ScanCancelled, ScanResult
 from dupimg.core.review import ReviewSession
 from dupimg.core.scanner import ImageFile
+from dupimg.core.watermark import ExportResult, WatermarkSettings
 from dupimg.ui import dialogs, image_card, scan_settings, thumbnails
 from dupimg.ui import worker as worker_module
 from dupimg.ui.folder_picker import FolderPicker
@@ -30,9 +31,10 @@ from dupimg.ui.scan_progress import ScanProgress
 from dupimg.ui.scan_settings import LabeledSlider, ScanSettings
 from dupimg.ui.summary_bar import SummaryBar
 from dupimg.ui.thumbnails import ThumbnailLoader
-from dupimg.ui.watermark_dialog import WatermarkDialog
+from dupimg.ui import watermark_tab
+from dupimg.ui.watermark_panel import WatermarkPanel
+from dupimg.ui.watermark_tab import WatermarkTab
 from dupimg.ui.worker import ScanWorker
-from dupimg.core.watermark import ExportResult, WatermarkSettings
 from dupimg.util import human_size
 
 pytestmark = pytest.mark.usefixtures("no_desktop")
@@ -143,7 +145,7 @@ def test_summary_shows_totals_and_blocks_removal_when_nothing_can_be_removed(qtb
     bar, session = SummaryBar(), ReviewSession()
     qtbot.addWidget(bar)
     trash = button(bar, "Move to Recycle Bin")
-    export = button(bar, "Export with watermark…")
+    export = button(bar, "Watermark kept photos…")
     bar.show_totals(session, can_remove=True)
     assert texts(bar) == "" and not trash.isEnabled() and not export.isEnabled()
 
@@ -212,7 +214,7 @@ def test_failed_exports_are_listed_with_their_reasons(qtbot, monkeypatch):
     shown = []
     monkeypatch.setattr(QMessageBox, "exec", lambda box: shown.append((box.text(), box.detailedText())))
     dialogs.show_failed_exports(None, ExportResult([(Path("a.jpg"), Path("out/a.jpg"))], [(Path("b.jpg"), "bad")]))
-    assert shown == [("1 photo exported.\n1 photo could not be exported.", "b.jpg\n    bad")]
+    assert shown == [("1 image exported.\n1 image could not be exported.", "b.jpg\n    bad")]
 
 
 def test_export_error_shows_its_message(qtbot, monkeypatch):
@@ -220,97 +222,6 @@ def test_export_error_shows_its_message(qtbot, monkeypatch):
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: shown.append(args[1:]))
     dialogs.show_export_error(None, "PermissionError: denied")
     assert shown == [("Export failed", "PermissionError: denied")]
-
-
-@pytest.mark.parametrize(("accepted", "expected"), [(True, True), (False, False)])
-def test_asking_for_an_export_returns_the_dialog_choices_or_none(qtbot, monkeypatch, tmp_path, accepted, expected):
-    def answer(dialog):
-        dialog._text_edit.setText("© me")
-        return WatermarkDialog.DialogCode.Accepted if accepted else WatermarkDialog.DialogCode.Rejected
-
-    monkeypatch.setattr(WatermarkDialog, "exec", answer)
-    chosen = dialogs.ask_watermark_export(None, None, WatermarkSettings(), tmp_path)
-    if expected:
-        assert chosen == (WatermarkSettings(text="© me"), tmp_path)
-    else:
-        assert chosen is None
-
-
-def watermark_dialog(qtbot, settings=WatermarkSettings(), out_dir=None, preview=None) -> WatermarkDialog:
-    dialog = WatermarkDialog(settings, out_dir, preview)
-    qtbot.addWidget(dialog)
-    return dialog
-
-
-def test_watermark_dialog_shows_and_returns_the_settings(qtbot, tmp_path):
-    chosen = WatermarkSettings(text="hi", text_color="#123456", opacity=0.5, anchor="top-left", jpeg_quality=80)
-    dialog = watermark_dialog(qtbot, chosen, tmp_path)
-    assert dialog.settings() == chosen and dialog.output_dir() == tmp_path
-    dialog._anchors.button(8).click()
-    dialog._margin._slider.setValue(5)
-    assert dialog.settings().anchor == "bottom-right" and dialog.settings().margin == 0.05
-
-
-def test_watermark_dialog_needs_a_mark_and_a_folder(qtbot, tmp_path):
-    dialog = watermark_dialog(qtbot)
-    assert not dialog._export_button.isEnabled() and "logo or type some text" in dialog._problem.text()
-    dialog._text_edit.setText("hi")
-    assert not dialog._export_button.isEnabled() and "folder" in dialog._problem.text()
-    dialog._out_edit.setText(str(tmp_path))
-    assert dialog._export_button.isEnabled() and dialog._problem.text() == ""
-
-
-def test_watermark_dialog_preview_follows_the_settings(qtbot, library, tmp_path):
-    dialog = watermark_dialog(qtbot, out_dir=tmp_path, preview=library["base"])
-    blank = dialog._preview.pixmap().toImage()
-    dialog._text_edit.setText("HELLO")
-    marked = dialog._preview.pixmap().toImage()
-    assert marked != blank
-    dialog._anchors.button(0).click()
-    assert dialog._preview.pixmap().toImage() != marked
-
-
-def test_watermark_dialog_without_a_readable_preview_says_so(qtbot, library):
-    assert watermark_dialog(qtbot, preview=library["broken"])._preview.text() == "No preview"
-
-
-def test_watermark_dialog_picks_and_clears_a_logo(qtbot, monkeypatch, tmp_path):
-    logo = tmp_path / "logo.png"
-    Image.new("RGBA", (10, 10), "red").save(logo)
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(logo), ""))
-    dialog = watermark_dialog(qtbot, out_dir=tmp_path)
-    button(dialog, "Choose logo…").click()
-    assert dialog.settings().logo_path == str(logo) and dialog._export_button.isEnabled()
-    button(dialog, "Clear").click()
-    assert dialog.settings().logo_path is None and not dialog._export_button.isEnabled()
-
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: ("", ""))
-    button(dialog, "Choose logo…").click()  # cancelled: nothing changes
-    assert dialog.settings().logo_path is None
-
-
-def test_watermark_dialog_reports_an_unreadable_logo(qtbot, tmp_path):
-    (tmp_path / "logo.png").write_bytes(b"not a png")
-    dialog = watermark_dialog(qtbot, WatermarkSettings(logo_path=str(tmp_path / "logo.png")), tmp_path)
-    assert "logo can't be read" in dialog._problem.text() and not dialog._export_button.isEnabled()
-
-
-def test_watermark_dialog_picks_a_colour_and_a_folder(qtbot, monkeypatch, tmp_path):
-    from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QColorDialog
-
-    dialog = watermark_dialog(qtbot)
-    monkeypatch.setattr(QColorDialog, "getColor", lambda *_args: QColor("#ff8800"))
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path))
-    dialog._color_button.click()
-    button(dialog, "Choose folder…").click()
-    assert dialog.settings().text_color == "#ff8800" and dialog.output_dir() == tmp_path
-
-    monkeypatch.setattr(QColorDialog, "getColor", lambda *_args: QColor())  # cancelled
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: "")
-    dialog._color_button.click()
-    button(dialog, "Choose folder…").click()
-    assert dialog.settings().text_color == "#ff8800" and dialog.output_dir() == tmp_path
 
 
 def test_scan_error_shows_its_message(qtbot, monkeypatch):
@@ -673,3 +584,266 @@ def test_worker_scans_real_files(qtbot, library):
         worker.start()
     assert worker.wait(5000)
     assert len(done.args[0].images) == 7
+
+
+# --- watermark settings ------------------------------------------------------
+
+
+def panel(qtbot, settings=WatermarkSettings()) -> WatermarkPanel:
+    made = WatermarkPanel(settings)
+    qtbot.addWidget(made)
+    return made
+
+
+def test_watermark_panel_shows_and_returns_the_settings(qtbot):
+    chosen = WatermarkSettings(text="hi", text_color="#123456", opacity=0.5, anchor="top-left", jpeg_quality=80)
+    shown = panel(qtbot, chosen)
+    assert shown.settings() == chosen
+    with qtbot.waitSignal(shown.changed):
+        shown._anchors.button(8).click()
+    shown._margin._slider.setValue(5)
+    assert shown.settings().anchor == "bottom-right" and shown.settings().margin == 0.05
+
+
+def test_watermark_panel_needs_a_logo_or_text(qtbot):
+    shown = panel(qtbot)
+    assert shown.problem() == "Choose a logo or type some text."
+    shown._text_edit.setText("hi")
+    assert shown.problem() == ""
+
+
+def test_watermark_preview_follows_the_settings_and_the_photo(qtbot, library):
+    shown = panel(qtbot)
+    assert shown._preview.text() == "No preview"
+    shown.set_preview(library["base"])
+    blank = shown._preview.pixmap().toImage()
+    shown._text_edit.setText("HELLO")
+    marked = shown._preview.pixmap().toImage()
+    assert marked != blank
+    shown._anchors.button(0).click()
+    assert shown._preview.pixmap().toImage() != marked
+    shown.set_preview(library["broken"])
+    assert shown._preview.text() == "No preview"
+
+
+def test_watermark_panel_picks_and_clears_a_logo(qtbot, monkeypatch, tmp_path):
+    logo = tmp_path / "logo.png"
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(logo), ""))
+    shown = panel(qtbot)
+    button(shown, "Choose logo…").click()
+    assert shown.settings().logo_path == str(logo) and shown.problem() == ""
+    button(shown, "Clear").click()
+    assert shown.settings().logo_path is None and shown.problem() != ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: ("", ""))
+    button(shown, "Choose logo…").click()  # cancelled: nothing changes
+    assert shown.settings().logo_path is None
+
+
+def test_watermark_panel_reports_an_unreadable_logo(qtbot, tmp_path):
+    (tmp_path / "logo.png").write_bytes(b"not a png")
+    shown = panel(qtbot, WatermarkSettings(logo_path=str(tmp_path / "logo.png")))
+    assert shown.problem().startswith("The logo can't be read")
+
+
+def test_watermark_panel_picks_a_colour(qtbot, monkeypatch):
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QColorDialog
+
+    shown = panel(qtbot)
+    monkeypatch.setattr(QColorDialog, "getColor", lambda *_args: QColor("#ff8800"))
+    shown._color_button.click()
+    assert shown.settings().text_color == "#ff8800"
+    monkeypatch.setattr(QColorDialog, "getColor", lambda *_args: QColor())  # cancelled
+    shown._color_button.click()
+    assert shown.settings().text_color == "#ff8800"
+
+
+# --- watermark tab -----------------------------------------------------------
+
+
+@pytest.fixture
+def tab(qtbot):
+    made = WatermarkTab(Thumbnails())
+    qtbot.addWidget(made)
+    made.show()
+    yield made
+    made.shutdown()
+
+
+def names(tab: WatermarkTab) -> list[str]:
+    return [path.name for path in tab.paths()]
+
+
+def ready_to_export(tab: WatermarkTab, out_dir: Path) -> None:
+    tab._panel._text_edit.setText("© me")
+    tab._out_edit.setText(str(out_dir))
+
+
+def wait_for_export(qtbot, tab: WatermarkTab) -> None:
+    qtbot.waitUntil(lambda: tab._worker is None, timeout=20000)
+
+
+def test_images_and_folders_are_added_once_and_the_first_is_previewed(qtbot, tab, library, monkeypatch):
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_args: ([str(library["base"]), str(library["text"])], ""))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(library["root"] / "sub"))
+    statuses = []
+    tab.status.connect(statuses.append)
+
+    button(tab, "Add images…").click()
+    assert names(tab) == ["base.png"] and tab._count.text() == "1 image"
+    assert statuses == ["Ignored 1 file that could not be read or are not images."]
+    assert tab._panel._photo is not None  # the first image is selected and previewed
+
+    button(tab, "Add folder…").click()
+    button(tab, "Add folder…").click()  # the same folder again adds nothing
+    assert names(tab) == ["base.png", "copy.png", "rotated.jpg"]
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_args: ([], ""))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: "")
+    button(tab, "Add images…").click()
+    button(tab, "Add folder…").click()
+    assert len(tab.paths()) == 3
+
+
+def test_dropped_files_and_folders_are_added(qtbot, tab, library):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    data = QMimeData()
+    data.setUrls([QUrl.fromLocalFile(str(library["other"])), QUrl.fromLocalFile(str(library["root"] / "sub"))])
+    position = QPoint(10, 10)
+    enter = QDragEnterEvent(position, Qt.DropAction.CopyAction, data, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    tab.dragEnterEvent(enter)
+    assert enter.isAccepted()
+    tab.dropEvent(QDropEvent(QPointF(position), Qt.DropAction.CopyAction, data, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    assert names(tab) == ["other.png", "copy.png", "rotated.jpg"]
+
+    web = QMimeData()
+    web.setUrls([QUrl("https://example.com/a.jpg")])
+    enter = QDragEnterEvent(position, Qt.DropAction.CopyAction, web, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter.ignore()
+    tab.dragEnterEvent(enter)
+    assert not enter.isAccepted()
+
+
+def test_images_can_be_removed_and_cleared(qtbot, tab, library):
+    tab.set_images([library["base"], library["other"], library["resized"]])
+    tab._list.clearSelection()
+    assert not tab._remove_button.isEnabled()
+    tab._list.setCurrentRow(1)
+    button(tab, "Remove").click()
+    assert names(tab) == ["base.png", "resized.png"]
+    tab.set_images([library["copy"]])  # replaces the list
+    assert names(tab) == ["copy.png"]
+    button(tab, "Clear").click()
+    assert tab.paths() == [] and tab._count.text() == "" and not tab._clear_button.isEnabled()
+
+
+def test_selecting_an_image_previews_it(qtbot, tab, library):
+    tab.set_images([library["base"], library["other"]])
+    first = tab._panel._photo
+    tab._list.setCurrentRow(1)
+    assert tab._panel._photo is not first and tab._panel._photo is not None
+
+
+def test_the_list_shows_thumbnails_for_the_rows_on_screen(qtbot, tab, library):
+    loader = tab._list._loader
+    tab.set_images([library["base"], library["other"]])
+    qtbot.waitUntil(lambda: len(loader.requested) >= 2)
+    pixmap = QPixmap(10, 10)
+    loader.get = lambda _path, _size: pixmap
+    loader.loaded.emit(str(library["other"]), watermark_tab._ICON)
+    loader.loaded.emit(str(library["other"]), 999)  # another size: ignored
+    loader.loaded.emit("unknown.jpg", watermark_tab._ICON)
+    assert not tab._list.item(1).icon().isNull()
+
+
+def test_export_needs_images_a_mark_and_a_folder(qtbot, tab, library, tmp_path):
+    export = tab._export_button
+    assert not export.isEnabled() and tab._problem.text() == "Add some images."
+    tab.set_images([library["base"]])
+    assert not export.isEnabled() and "logo or type some text" in tab._problem.text()
+    tab._panel._text_edit.setText("hi")
+    assert not export.isEnabled() and "folder" in tab._problem.text()
+    tab._out_edit.setText(str(tmp_path))
+    assert export.isEnabled() and tab._problem.text() == ""
+
+
+def test_the_output_folder_can_be_chosen(qtbot, tab, monkeypatch, tmp_path):
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path))
+    button(tab, "Choose folder…").click()
+    assert tab._out_edit.text() == str(tmp_path)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: "")
+    button(tab, "Choose folder…").click()
+    assert tab._out_edit.text() == str(tmp_path)
+
+
+def test_export_writes_every_listed_image_and_remembers_the_settings(qtbot, tab, library, tmp_path):
+    statuses = []
+    tab.status.connect(statuses.append)
+    tab.set_images([library["base"], library["rotated"]])
+    out_dir = tmp_path / "out"
+    ready_to_export(tab, out_dir)
+    tab._export_button.click()
+    wait_for_export(qtbot, tab)
+    assert sorted(p.name for p in out_dir.iterdir()) == ["base.png", "rotated.jpg"]
+    assert statuses[-1] == f"Exported 2 images to {out_dir}."
+    assert tab._export_button.text() == "Export" and not tab._progress.isVisible()
+
+    again = WatermarkTab(Thumbnails())  # a new tab starts with the last choices
+    qtbot.addWidget(again)
+    assert again._panel.settings().text == "© me" and again._out_edit.text() == str(out_dir)
+
+
+def test_export_can_be_cancelled_and_locks_the_tab_meanwhile(qtbot, tab, library, monkeypatch, tmp_path):
+    from dupimg.ui import export_worker
+
+    started = threading.Event()
+
+    def slow_export(files, _out_dir, _settings, report, cancelled):
+        report(0, len(files))
+        started.set()
+        while not cancelled():
+            threading.Event().wait(0.01)
+        return ExportResult(cancelled=True)
+
+    monkeypatch.setattr(export_worker, "export_watermarked", slow_export)
+    statuses = []
+    tab.status.connect(statuses.append)
+    tab.set_images([library["base"]])
+    ready_to_export(tab, tmp_path)
+    tab._export_button.click()
+    assert started.wait(5)
+    qtbot.waitUntil(lambda: tab._progress.format() == "Exporting 0 / 1")
+    assert tab._export_button.text() == "Cancel" and tab._progress.isVisible()
+    assert not tab._add_files_button.isEnabled() and not tab._panel.isEnabled()
+    tab._export_button.click()
+    wait_for_export(qtbot, tab)
+    assert statuses[-1] == f"Export cancelled. Exported 0 images to {tmp_path}."
+    assert tab._add_files_button.isEnabled()
+
+
+def test_export_problems_are_reported(qtbot, tab, library, monkeypatch, tmp_path):
+    from dupimg.ui import export_worker
+
+    reported, errors = [], []
+    monkeypatch.setattr(dialogs, "show_failed_exports", lambda _parent, result: reported.append(result))
+    monkeypatch.setattr(dialogs, "show_export_error", lambda _parent, message: errors.append(message))
+    gone = tmp_path / "gone.png"
+    make_picture(9).save(gone)
+    tab.set_images([gone, library["broken"]])
+    gone.unlink()  # removed after it was added
+    ready_to_export(tab, tmp_path / "out")
+    tab._export_button.click()
+    wait_for_export(qtbot, tab)
+    assert [path for path, _reason in reported[0].failed] == [gone, library["broken"]]
+
+    def refuse(*_args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(export_worker, "export_watermarked", refuse)
+    tab._export_button.click()
+    wait_for_export(qtbot, tab)
+    assert errors == ["PermissionError: denied"]

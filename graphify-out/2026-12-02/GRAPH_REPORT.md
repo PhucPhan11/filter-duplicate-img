@@ -1,7 +1,7 @@
 # Graph Report - filter-duplicate-img  (2026-12-02)
 
 ## Corpus Check
-- 51 files · ~26,013 words
+- 51 files · ~26,405 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 6 file(s) not represented in the graph (top: (none) 2, .stackdump 1, .iml 1)
 

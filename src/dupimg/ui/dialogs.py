@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
 
-from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QMessageBox, QWidget
 
 from ..core.actions import TrashResult
 from ..core.ai import models
 from ..core.scanner import Skipped
-from ..core.watermark import ExportResult, WatermarkSettings
+from ..core.watermark import ExportResult
 from ..util import human_size, plural
 
 
@@ -54,28 +54,16 @@ def show_failed_removals(parent: QWidget, result: TrashResult) -> None:
     _show_file_list(parent, QMessageBox.Icon.Warning, "Some files were not moved", text, result.failed)
 
 
-def ask_watermark_export(
-    parent: QWidget, preview_path: Path | None, settings: WatermarkSettings, out_dir: Path | None
-) -> tuple[WatermarkSettings, Path] | None:
-    """Ask how to watermark and where to save. None if the user cancels."""
-    from .watermark_dialog import WatermarkDialog  # not at import time: it pulls in the preview code
-
-    dialog = WatermarkDialog(settings, out_dir, preview_path, parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return dialog.settings(), dialog.output_dir()
-
-
 def show_export_error(parent: QWidget, message: str) -> None:
     QMessageBox.critical(parent, "Export failed", message)
 
 
 def show_failed_exports(parent: QWidget, result: ExportResult) -> None:
     text = (
-        f"{plural(len(result.written), 'photo')} exported.\n"
-        f"{plural(len(result.failed), 'photo')} could not be exported."
+        f"{plural(len(result.written), 'image')} exported.\n"
+        f"{plural(len(result.failed), 'image')} could not be exported."
     )
-    _show_file_list(parent, QMessageBox.Icon.Warning, "Some photos were not exported", text, result.failed)
+    _show_file_list(parent, QMessageBox.Icon.Warning, "Some images were not exported", text, result.failed)
 
 
 def _show_file_list(
