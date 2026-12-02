@@ -1,0 +1,237 @@
+"""Stamp a logo and/or text on photos and export them as new files. Originals are never changed."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field, fields, replace
+from functools import lru_cache
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .actions import _problem
+from .hashing import HashedImage, load_full
+from .scanner import RAW_EXTENSIONS
+
+ANCHORS = (
+    "top-left", "top-center", "top-right",
+    "middle-left", "middle-center", "middle-right",
+    "bottom-left", "bottom-center", "bottom-right",
+)  # fmt: skip
+
+# Formats whose save() takes a quality setting.
+_QUALITY_FORMATS = {"JPEG", "WEBP", "HEIF"}
+# Modes kept as they are; anything else is saved as RGB, or RGBA if it has transparency.
+_KEPT_MODES = {"RGB", "RGBA", "CMYK", "L", "LA"}
+
+
+@dataclass(frozen=True, slots=True)
+class WatermarkSettings:
+    logo_path: str | None = None
+    logo_scale: float = 0.15  # the logo's longer side, as a fraction of the photo's shorter side
+    text: str = ""
+    text_size: float = 0.035  # text height, as a fraction of the photo's shorter side
+    text_color: str = "#ffffff"
+    opacity: float = 0.8
+    anchor: str = "bottom-right"
+    margin: float = 0.02  # gap to the photo's edge, as a fraction of its shorter side
+    jpeg_quality: int = 92
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.logo_path and not self.text.strip()
+
+
+@dataclass(slots=True)
+class ExportResult:
+    written: list[tuple[Path, Path]] = field(default_factory=list)  # (source, new file)
+    failed: list[tuple[Path, str]] = field(default_factory=list)
+    cancelled: bool = False
+
+
+# --- drawing ---------------------------------------------------------------
+
+
+@lru_cache(maxsize=16)
+def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    try:
+        return ImageFont.truetype("arial.ttf", size)
+    except OSError:
+        return ImageFont.load_default(size)
+
+
+def load_logo(path: str | Path) -> Image.Image:
+    with Image.open(path) as logo:
+        return logo.convert("RGBA")
+
+
+def apply_watermark(image: Image.Image, settings: WatermarkSettings, logo: Image.Image | None = None) -> Image.Image:
+    """Return a copy of `image` with the logo above the text, placed at the settings' anchor.
+
+    Sizes are relative to the photo, so the mark looks the same on small and large photos.
+    """
+    width, height = image.size
+    short = min(width, height)
+    text = settings.text.strip()
+    items: list[tuple[Image.Image | str, int, int]] = []
+    if logo is not None:
+        longest = max(1, round(settings.logo_scale * short))
+        ratio = longest / max(logo.size)
+        size = (max(1, round(logo.width * ratio)), max(1, round(logo.height * ratio)))
+        items.append((logo.resize(size, Image.Resampling.LANCZOS), *size))
+    if text:
+        font = _font(max(6, round(settings.text_size * short)))
+        left, top, right, bottom = font.getbbox(text)
+        items.append((text, right - left, bottom - top))
+    if not items:
+        return image.copy()
+
+    gap = round(0.01 * short)
+    margin = round(settings.margin * short)
+    block_w = max(w for _item, w, _h in items)
+    block_h = sum(h for _item, _w, h in items) + gap * (len(items) - 1)
+    vertical, horizontal = settings.anchor.split("-") if settings.anchor in ANCHORS else ("bottom", "right")
+    x0 = _place(horizontal, width, block_w, margin, ("left", "center"))
+    y = _place(vertical, height, block_h, margin, ("top", "middle"))
+
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    for item, w, h in items:
+        x = _place(horizontal, block_w, w, 0, ("left", "center")) + x0
+        if isinstance(item, Image.Image):
+            overlay.alpha_composite(item, (x, y))
+        else:
+            left, top, _right, _bottom = font.getbbox(item)
+            draw.text((x - left, y - top), item, font=font, fill=settings.text_color)
+        y += h + gap
+    alpha = max(0.0, min(1.0, settings.opacity))
+    overlay.putalpha(overlay.getchannel("A").point(lambda a: round(a * alpha)))
+
+    result = Image.alpha_composite(image.convert("RGBA"), overlay)
+    if image.mode in _KEPT_MODES:
+        return result if image.mode == "RGBA" else result.convert(image.mode)
+    has_alpha = "A" in image.getbands() or "transparency" in image.info
+    return result if has_alpha else result.convert("RGB")
+
+
+def _place(where: str, space: int, size: int, margin: int, before: tuple[str, str]) -> int:
+    """Offset of something `size` long inside `space`: at the start, centred, or at the end."""
+    if where == before[0]:
+        return margin
+    if where == before[1]:
+        return (space - size) // 2
+    return space - margin - size
+
+
+# --- export ----------------------------------------------------------------
+
+
+def _target(out_dir: Path, source: Path) -> Path:
+    """A path in `out_dir` for `source` that does not exist yet. RAW files become JPEG."""
+    suffix = ".jpg" if source.suffix.lower() in RAW_EXTENSIONS else source.suffix
+    candidate = out_dir / f"{source.stem}{suffix}"
+    number = 2
+    while candidate.exists():
+        candidate = out_dir / f"{source.stem} ({number}){suffix}"
+        number += 1
+    return candidate
+
+
+def _export_one(image: HashedImage, out_dir: Path, settings: WatermarkSettings, logo: Image.Image | None) -> Path:
+    full = load_full(image.file.path)
+    marked = apply_watermark(full.image, settings, logo)
+    options: dict = {"format": full.format}
+    if full.exif:
+        options["exif"] = full.exif
+    if full.icc:
+        options["icc_profile"] = full.icc
+    if full.format in _QUALITY_FORMATS:
+        options["quality"] = settings.jpeg_quality
+    target = _target(out_dir, image.file.path)
+    try:
+        with target.open("xb") as handle:  # "x": never replace a file, even one created a moment ago
+            marked.save(handle, **options)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def export_watermarked(
+    images: Iterable[HashedImage],
+    out_dir: str | Path,
+    settings: WatermarkSettings,
+    progress: Callable[[int, int], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> ExportResult:
+    """Write a watermarked copy of each image to `out_dir`, keeping its format and size.
+
+    Existing files are never overwritten: a name already taken gets " (2)", " (3)"…
+    A file that changed since the scan is not exported. One failure never stops the rest.
+    Raises OSError if `out_dir` cannot be created, or the logo cannot be read.
+    """
+    images = list(images)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    logo = load_logo(settings.logo_path) if settings.logo_path else None
+    result = ExportResult()
+    for done, image in enumerate(images):
+        if cancelled and cancelled():
+            result.cancelled = True
+            break
+        if progress:
+            progress(done, len(images))
+        path = image.file.path
+        if problem := _problem(image.file):
+            result.failed.append((path, problem))
+            continue
+        try:
+            result.written.append((path, _export_one(image, out_dir, settings, logo)))
+        except Exception as exc:  # one unreadable or unwritable photo must not stop the export
+            result.failed.append((path, f"{type(exc).__name__}: {exc}"))
+    else:
+        if progress:
+            progress(len(images), len(images))
+    return result
+
+
+# --- remembered settings ---------------------------------------------------
+
+
+def settings_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or Path.home() / ".cache"
+    return Path(base) / "dupimg" / "watermark.json"
+
+
+def load_settings() -> tuple[WatermarkSettings, Path | None]:
+    """The settings and output folder used last time; defaults for anything missing or invalid."""
+    try:
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return WatermarkSettings(), None
+    if not isinstance(data, dict):
+        return WatermarkSettings(), None
+    settings = WatermarkSettings()
+    for spec in fields(WatermarkSettings):
+        value, default = data.get(spec.name), getattr(settings, spec.name)
+        if spec.name == "logo_path":
+            ok = value is None or isinstance(value, str)
+        elif isinstance(default, float):
+            ok = isinstance(value, int | float) and not isinstance(value, bool)
+        else:
+            ok = type(value) is type(default)
+        if ok:
+            settings = replace(settings, **{spec.name: float(value) if isinstance(default, float) else value})
+    if settings.anchor not in ANCHORS:
+        settings = replace(settings, anchor=WatermarkSettings().anchor)
+    out_dir = data.get("output_dir")
+    return settings, Path(out_dir) if isinstance(out_dir, str) and out_dir else None
+
+
+def save_settings(settings: WatermarkSettings, out_dir: Path | None) -> None:
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = asdict(settings) | {"output_dir": str(out_dir) if out_dir else None}
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")

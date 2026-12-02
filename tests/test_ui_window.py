@@ -21,6 +21,7 @@ from dupimg.core.ai.analysis import Analysis
 from dupimg.core.hashing import HashedImage
 from dupimg.core.pipeline import ScanCancelled, ScanResult
 from dupimg.core.scanner import ImageFile
+from dupimg.core.watermark import ExportResult, WatermarkSettings
 from dupimg.ui import dialogs, scan_settings
 from dupimg.ui import worker as worker_module
 from dupimg.ui.image_card import THUMB_SIZE, ImageCard
@@ -377,3 +378,106 @@ def test_starting_the_app_shows_the_main_window_and_returns_its_exit_code(qapp, 
         patch.setattr(QtWidgets, "QApplication", App)  # only one real QApplication can exist
         main()
     assert shown == ["Duplicate Image Filter"] and stopped.value.code == 7
+
+
+# --- watermark export --------------------------------------------------------
+
+
+def wait_for_export(qtbot, window: MainWindow) -> None:
+    qtbot.waitUntil(lambda: window._export_worker is None, timeout=20000)
+
+
+def answer_export(monkeypatch, settings: WatermarkSettings | None, out_dir: Path | None, asked=None):
+    def ask(_parent, preview, saved, saved_dir):
+        if asked is not None:
+            asked.append((preview, saved, saved_dir))
+        return None if settings is None else (settings, out_dir)
+
+    monkeypatch.setattr(dialogs, "ask_watermark_export", ask)
+
+
+def test_export_writes_a_watermarked_copy_of_every_kept_photo(qtbot, window, library, monkeypatch, tmp_path):
+    export = button(window, "Export with watermark…")
+    assert not export.isEnabled()
+    scan(qtbot, window, library["root"])
+    cards(window)["copy.png"]._toggle.click()  # keep one of the suggested removals
+    out_dir = tmp_path / "out"
+    asked = []
+    answer_export(monkeypatch, WatermarkSettings(text="© me"), out_dir, asked)
+    export.click()
+    wait_for_export(qtbot, window)
+
+    # The preview is the selected group's keeper; nothing was remembered yet.
+    assert asked == [(window._session.groups[0].keeper.file.path, WatermarkSettings(), None)]
+    kept = {"base.png", "copy.png", "other.png"} - marked(window)
+    assert sorted(path.name for path in out_dir.iterdir()) == sorted(kept)
+    assert window.statusBar().currentMessage() == f"Exported {len(kept)} photos to {out_dir}."
+    assert window._scan_button.text() == "Scan" and export.isEnabled()
+
+    # The next export starts from the choices made this time.
+    answer_export(monkeypatch, None, None, asked)
+    export.click()
+    assert asked[-1][1:] == (WatermarkSettings(text="© me"), out_dir)
+
+
+def test_cancelling_the_export_dialog_writes_nothing(qtbot, window, monkeypatch, tmp_path):
+    scan_fake(qtbot, window, monkeypatch, two_pairs())
+    answer_export(monkeypatch, None, None)
+    button(window, "Export with watermark…").click()
+    assert window._export_worker is None and window._scan_button.text() == "Scan"
+
+
+def test_scan_and_removal_wait_while_an_export_runs_and_it_can_be_cancelled(qtbot, window, monkeypatch, tmp_path):
+    from dupimg.ui import export_worker
+
+    scan_fake(qtbot, window, monkeypatch, two_pairs())
+    started, release = threading.Event(), threading.Event()
+
+    def slow_export(images, _out_dir, _settings, report, cancelled):
+        report(0, len(images))
+        started.set()
+        while not cancelled():
+            release.wait(0.01)
+        return ExportResult(cancelled=True)
+
+    monkeypatch.setattr(export_worker, "export_watermarked", slow_export)
+    answer_export(monkeypatch, WatermarkSettings(text="x"), tmp_path)
+    export = button(window, "Export with watermark…")
+    export.click()
+    assert started.wait(5)
+    assert window._scan_button.text() == "Cancel export"
+    assert not export.isEnabled() and not button(window, "Move to Recycle Bin").isEnabled()
+    assert not window._folder_picker.isEnabled()
+
+    window._scan_button.click()  # cancel
+    wait_for_export(qtbot, window)
+    assert window.statusBar().currentMessage() == f"Export cancelled. Exported 0 photos to {tmp_path}."
+    assert export.isEnabled() and button(window, "Move to Recycle Bin").isEnabled()
+
+
+def test_an_export_that_cannot_start_shows_the_error(qtbot, window, monkeypatch, tmp_path):
+    from dupimg.ui import export_worker
+
+    scan_fake(qtbot, window, monkeypatch, two_pairs())
+    answer_export(monkeypatch, WatermarkSettings(text="x"), tmp_path)
+    errors = []
+    monkeypatch.setattr(dialogs, "show_export_error", lambda _parent, message: errors.append(message))
+
+    def refuse(*_args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(export_worker, "export_watermarked", refuse)
+    button(window, "Export with watermark…").click()
+    wait_for_export(qtbot, window)
+    assert errors == ["PermissionError: denied"]
+
+
+def test_photos_that_fail_to_export_are_listed(qtbot, window, monkeypatch, tmp_path):
+    scan_fake(qtbot, window, monkeypatch, two_pairs())  # files that do not exist on disk
+    answer_export(monkeypatch, WatermarkSettings(text="x"), tmp_path)
+    failures = []
+    monkeypatch.setattr(dialogs, "show_failed_exports", lambda _parent, result: failures.append(result))
+    button(window, "Export with watermark…").click()
+    wait_for_export(qtbot, window)
+    assert failures[0].failed == [(A, "file no longer exists"), (C, "file no longer exists")]
+    assert window.statusBar().currentMessage() == f"Exported 0 photos to {tmp_path}."

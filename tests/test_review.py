@@ -110,3 +110,12 @@ def test_without_ai_analyses_and_scene_pairs_are_ignored():
     assert [image.file.path for image in session.groups[0].images] == [A, B]
     assert all(image.analysis is None for image in session.groups[0].images)
     assert all(image.analysis for image in session.images)  # kept for when AI is turned back on
+
+
+def test_kept_is_every_image_not_marked_including_ungrouped_ones(session):
+    lone = Path("lone.jpg")
+    session.load(ScanResult([*session.images, fake(lone, 5, 0xFFFF_FFFF_0000)]))
+    regroup(session)
+    assert {image.file.path for image in session.kept()} == {A, C, lone}
+    session.keep_all(group_of(session, A))
+    assert {image.file.path for image in session.kept()} == {A, B, C, lone}

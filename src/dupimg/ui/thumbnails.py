@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
+from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 from PySide6.QtGui import QImage, QPixmap
 
@@ -17,7 +18,11 @@ def load_thumbnail(path: str, size: int) -> QImage:
     """Decode the same way hashing does, so HEIC, RAW and EXIF rotation all match."""
     upright = load_upright(path, min_size=(size, size))[0]
     upright.thumbnail((size, size))
-    rgba = upright.convert("RGBA")
+    return to_qimage(upright)
+
+
+def to_qimage(image: Image.Image) -> QImage:
+    rgba = image.convert("RGBA")
     data = rgba.tobytes()
     return QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888).copy()
 

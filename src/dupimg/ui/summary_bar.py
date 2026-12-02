@@ -1,4 +1,4 @@
-"""Bottom bar: totals, skipped files and the one destructive button."""
+"""Bottom bar: totals, skipped files, the watermark export and the one destructive button."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from ..util import human_size, plural
 class SummaryBar(QWidget):
     skipped_clicked = Signal()
     trash_clicked = Signal()
+    export_clicked = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -20,6 +21,10 @@ class SummaryBar(QWidget):
         self._skipped_button.setFlat(True)
         self._skipped_button.setVisible(False)
         self._skipped_button.clicked.connect(self.skipped_clicked)
+        self._export_button = QPushButton("Export with watermark…")
+        self._export_button.setMinimumHeight(36)
+        self._export_button.setToolTip("Save copies of the photos you keep, with your logo or text on them.")
+        self._export_button.clicked.connect(self.export_clicked)
         self._trash_button = QPushButton("Move to Recycle Bin")
         self._trash_button.setMinimumHeight(36)
         self._trash_button.clicked.connect(self.trash_clicked)
@@ -28,6 +33,7 @@ class SummaryBar(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._totals, 1)
         layout.addWidget(self._skipped_button)
+        layout.addWidget(self._export_button)
         layout.addWidget(self._trash_button)
 
     def show_totals(self, session: ReviewSession, can_remove: bool) -> None:
@@ -39,6 +45,7 @@ class SummaryBar(QWidget):
         else:
             self._totals.setText("No duplicate groups." if session.images else "")
         self._trash_button.setEnabled(count > 0 and can_remove)
+        self._export_button.setEnabled(bool(session.images) and can_remove)
 
     def show_skipped_count(self, count: int) -> None:
         self._skipped_button.setText(f"{plural(count, 'file')} skipped")

@@ -26,6 +26,10 @@ class ReviewSession:
         """Total bytes of the files marked for removal."""
         return sum(image.file.size for group in self.groups for image in group.images if image.file.path in self.marked)
 
+    def kept(self) -> list[HashedImage]:
+        """Every scanned image not marked for removal, including those in no group."""
+        return [image for image in self.images if image.file.path not in self.marked]
+
     def load(self, result: ScanResult) -> None:
         """Start reviewing a new scan. Call `regroup` afterwards to build its groups."""
         self.images = result.images

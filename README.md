@@ -18,6 +18,7 @@ uv run python -m dupimg
 1. **Add folder…** for each folder to search (subfolders are included), then **Scan**.
 2. Pick a group on the left. The suggested keeper (highest resolution, then lossless format, larger file, older file) is marked **Keep**; the rest are marked **Remove**. Click a button to flip it, or **Keep all in this group** to skip the group.
 3. **Move to Recycle Bin** removes everything marked. Files can be restored from the Recycle Bin.
+4. Optionally, **Export with watermark…** saves copies of every photo you keep (everything not marked **Remove**) to a folder of your choice, with your logo (a PNG with transparency works best) and/or a line of text stamped on them, like Lightroom's export watermark. Pick the size, opacity, colour and one of nine positions with a live preview. Copies keep each photo's format, resolution, EXIF and colour profile; camera RAW files are developed and saved as JPEG, and animated GIF/WebP files are skipped. Originals are never changed, and existing files are never overwritten (a taken name gets ` (2)`). Your choices are remembered in `%LOCALAPPDATA%\dupimg\watermark.json`.
 
 The **Similarity tolerance** slider sets how many of the 64 perceptual-hash bits may differ (0 = strictest, 16 = loosest, default 6). Moving it regroups without rescanning.
 
@@ -52,5 +53,5 @@ uv run --extra ai pytest --cov    # with coverage, which must be above 95% (need
 
 ## Layout
 
-- `src/dupimg/core/` scanning, hashing, cache, grouping, keeper ranking, Recycle Bin action (no GUI imports)
-- `src/dupimg/ui/` PySide6 window, group list, review pane, background scan and thumbnail loading
+- `src/dupimg/core/` scanning, hashing, cache, grouping, keeper ranking, Recycle Bin action, watermark export (no GUI imports)
+- `src/dupimg/ui/` PySide6 window, group list, review pane, watermark dialog, background scan, export and thumbnail loading

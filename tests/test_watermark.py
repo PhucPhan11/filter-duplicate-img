@@ -1,0 +1,255 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageChops, ImageCms
+
+from conftest import make_picture
+from dupimg.core import hashing, watermark
+from dupimg.core.hashing import HashedImage, UnsupportedForExport, load_full
+from dupimg.core.scanner import ImageFile
+from dupimg.core.watermark import ANCHORS, WatermarkSettings, apply_watermark, export_watermarked
+
+RED = (255, 0, 0, 255)
+
+
+def scanned(path: Path) -> HashedImage:
+    stat = path.stat()
+    return HashedImage(ImageFile(path, stat.st_size, stat.st_mtime_ns), None, 0, 0, 0)
+
+
+def solid_logo(size=(40, 20)) -> Image.Image:
+    return Image.new("RGBA", size, RED)
+
+
+def red_box(image: Image.Image) -> tuple[int, int, int, int] | None:
+    """Bounding box of the clearly red pixels."""
+    mask = image.convert("RGB").point(lambda v: 255 if v > 200 else 0).getchannel("R")
+    other = image.convert("RGB").getchannel("G").point(lambda v: 255 if v < 60 else 0)
+    return ImageChops.multiply(mask, other).getbbox()
+
+
+# --- drawing ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("anchor", ANCHORS)
+def test_the_logo_lands_at_the_anchor(anchor):
+    photo = Image.new("RGB", (1000, 500), "black")
+    settings = WatermarkSettings(anchor=anchor, logo_scale=0.2, margin=0.04, opacity=1.0)
+    box = red_box(apply_watermark(photo, settings, solid_logo()))
+    # Logo's longer side is 20% of the shorter side (500) = 100 x 50; margin 4% of 500 = 20.
+    assert (box[2] - box[0], box[3] - box[1]) == (100, 50)
+    vertical, horizontal = anchor.split("-")
+    expected_x = {"left": 20, "center": 450, "right": 880}[horizontal]
+    expected_y = {"top": 20, "middle": 225, "bottom": 430}[vertical]
+    assert (box[0], box[1]) == (expected_x, expected_y)
+
+
+def test_opacity_blends_the_mark_with_the_photo():
+    photo = Image.new("RGB", (200, 200), "black")
+    out = apply_watermark(photo, WatermarkSettings(anchor="middle-center", opacity=0.5), solid_logo())
+    assert out.getpixel((100, 100)) == (128, 0, 0)
+
+
+def test_text_is_drawn_and_sits_under_the_logo():
+    photo = Image.new("RGB", (800, 600), "black")
+    settings = WatermarkSettings(text="© Test", text_color="#00ff00", anchor="top-left", opacity=1.0)
+    out = apply_watermark(photo, settings, solid_logo())
+    green = out.getchannel("G").point(lambda v: 255 if v > 200 else 0).getbbox()
+    logo = red_box(out)
+    assert green is not None and logo is not None
+    assert green[1] > logo[3]  # text below the logo
+    assert green[0] == logo[0]  # both aligned left
+
+
+def test_nothing_to_draw_leaves_the_photo_as_it_was():
+    photo = make_picture(3, (120, 80))
+    assert apply_watermark(photo, WatermarkSettings()).tobytes() == photo.tobytes()
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L", "CMYK", "P"])
+def test_the_photo_keeps_its_mode_where_it_can(mode):
+    photo = Image.new(mode, (100, 100))
+    out = apply_watermark(photo, WatermarkSettings(text="x"))
+    assert out.mode == ("RGB" if mode == "P" else mode)
+    assert out.size == photo.size
+
+
+# --- loading at full size ----------------------------------------------------
+
+
+def test_load_full_is_upright_full_size_with_orientation_reset(library):
+    full = load_full(library["rotated"])
+    assert full.image.size == (640, 480)
+    assert full.format == "JPEG"
+    exif = Image.Exif()
+    exif.load(full.exif)
+    assert 0x0112 not in exif
+
+
+def test_load_full_refuses_animations(tmp_path):
+    path = tmp_path / "anim.gif"
+    frames = [make_picture(seed, (60, 40)) for seed in (1, 2)]
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    with pytest.raises(UnsupportedForExport):
+        load_full(path)
+
+
+def test_load_full_develops_raw_files_as_jpeg(tmp_path, monkeypatch):
+    developed = make_picture(4, (300, 200))
+
+    class FakeRaw:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def postprocess(self, **_kwargs):
+            return developed
+
+    monkeypatch.setattr(hashing.rawpy, "imread", lambda _path: FakeRaw())
+    monkeypatch.setattr(hashing.Image, "fromarray", lambda array: array)  # numpy is only in the AI extra
+    full = load_full(tmp_path / "shot.CR2")
+    assert (full.format, full.image.size) == ("JPEG", (300, 200))
+
+
+# --- export ------------------------------------------------------------------
+
+
+def test_export_keeps_size_format_exif_and_leaves_the_original(library, tmp_path):
+    out_dir = tmp_path / "out"
+    sources = [library["rotated"], library["base"]]
+    before = {path: path.read_bytes() for path in sources}
+    result = export_watermarked([scanned(p) for p in sources], out_dir, WatermarkSettings(text="hello"))
+
+    assert result.failed == []
+    assert [(src, dst.name) for src, dst in result.written] == [
+        (library["rotated"], "rotated.jpg"),
+        (library["base"], "base.png"),
+    ]
+    with Image.open(out_dir / "rotated.jpg") as img:
+        assert (img.format, img.size) == ("JPEG", (640, 480))  # stored upright now
+        assert img.getexif().get(0x0112, 1) == 1
+    with Image.open(out_dir / "base.png") as img:
+        assert (img.format, img.size) == ("PNG", (640, 480))
+    assert {path: path.read_bytes() for path in sources} == before
+
+
+def test_export_never_overwrites(library, tmp_path):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "base.png").write_bytes(b"mine")
+    image = scanned(library["base"])
+    result = export_watermarked([image, image], out_dir, WatermarkSettings(text="x"))
+    assert [dst.name for _src, dst in result.written] == ["base (2).png", "base (3).png"]
+    assert (out_dir / "base.png").read_bytes() == b"mine"
+
+
+def test_export_keeps_the_colour_profile(tmp_path):
+    source = tmp_path / "srgb.jpg"
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    make_picture(5).save(source, icc_profile=icc)
+    result = export_watermarked([scanned(source)], tmp_path / "out", WatermarkSettings(text="x"))
+    with Image.open(result.written[0][1]) as img:
+        assert img.info.get("icc_profile") == icc
+
+
+def test_changed_and_broken_files_fail_without_stopping_the_rest(library, tmp_path):
+    changed = scanned(library["other"])
+    os.utime(library["other"], ns=(0, changed.file.mtime_ns + 10**9))
+    images = [changed, scanned(library["broken"]), scanned(library["base"])]
+    result = export_watermarked(images, tmp_path / "out", WatermarkSettings(text="x"))
+
+    assert [src for src, _dst in result.written] == [library["base"]]
+    reasons = dict(result.failed)
+    assert reasons[library["other"]] == "file changed since the scan"
+    assert library["broken"] in reasons
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["base.png"]  # no half-written file
+
+
+def test_a_failed_save_leaves_no_partial_file(library, tmp_path, monkeypatch):
+    def broken_save(self, *_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Image.Image, "save", broken_save)
+    result = export_watermarked([scanned(library["base"])], tmp_path / "out", WatermarkSettings(text="x"))
+    assert result.failed == [(library["base"], "OSError: disk full")]
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_export_reports_progress_and_can_be_cancelled(library, tmp_path):
+    images = [scanned(library["base"]), scanned(library["other"]), scanned(library["resized"])]
+    seen = []
+    result = export_watermarked(
+        images, tmp_path / "out", WatermarkSettings(text="x"), lambda d, t: seen.append((d, t)), lambda: len(seen) >= 2
+    )
+    assert result.cancelled
+    assert seen == [(0, 3), (1, 3)]
+    assert len(result.written) == 2
+
+    seen.clear()
+    export_watermarked(images, tmp_path / "out2", WatermarkSettings(text="x"), lambda d, t: seen.append((d, t)))
+    assert seen[-1] == (3, 3)
+
+
+def test_export_uses_the_logo_file(library, tmp_path):
+    logo_path = tmp_path / "logo.png"
+    solid_logo().save(logo_path)
+    settings = WatermarkSettings(logo_path=str(logo_path), opacity=1.0, anchor="top-left")
+    result = export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+    with Image.open(result.written[0][1]) as img:
+        assert img.getpixel((15, 15))[:3] == (255, 0, 0)
+
+
+def test_an_unreadable_logo_stops_the_export_before_it_starts(library, tmp_path):
+    settings = WatermarkSettings(logo_path=str(tmp_path / "missing.png"))
+    with pytest.raises(OSError):
+        export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+
+
+# --- remembered settings -----------------------------------------------------
+
+
+def test_settings_round_trip():
+    chosen = WatermarkSettings(logo_path="C:/logo.png", text="© me", opacity=0.5, anchor="top-left")
+    watermark.save_settings(chosen, Path("D:/export"))
+    assert watermark.load_settings() == (chosen, Path("D:/export"))
+
+
+def test_missing_or_corrupt_settings_fall_back_to_defaults():
+    assert watermark.load_settings() == (WatermarkSettings(), None)
+    path = watermark.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    assert watermark.load_settings() == (WatermarkSettings(), None)
+    path.write_text("[1, 2]")
+    assert watermark.load_settings() == (WatermarkSettings(), None)
+
+
+def test_invalid_settings_values_are_replaced_one_by_one():
+    path = watermark.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"text": 5, "opacity": 1, "anchor": "nowhere", "jpeg_quality": True, "logo_path": 3, "output_dir": ""}
+    path.write_text(json.dumps(data))
+    settings, out_dir = watermark.load_settings()
+    assert settings == WatermarkSettings(opacity=1.0)
+    assert out_dir is None
+
+
+def test_text_is_drawn_even_without_arial(monkeypatch):
+    real_truetype = watermark.ImageFont.truetype
+
+    def no_arial(font, *args, **kwargs):
+        if font == "arial.ttf":
+            raise OSError("cannot open resource")
+        return real_truetype(font, *args, **kwargs)  # load_default uses this for its built-in font
+
+    monkeypatch.setattr(watermark.ImageFont, "truetype", no_arial)
+    watermark._font.cache_clear()
+    try:
+        out = apply_watermark(Image.new("RGB", (400, 300), "black"), WatermarkSettings(text="hi", opacity=1.0))
+    finally:
+        watermark._font.cache_clear()
+    assert out.getbbox() is not None

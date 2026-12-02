@@ -43,13 +43,17 @@ def real_models(monkeypatch):
 def no_desktop(monkeypatch):
     """Fail instead of blocking on a dialog or opening another program."""
     from PySide6.QtGui import QDesktopServices
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from PySide6.QtWidgets import QColorDialog, QFileDialog, QMessageBox
 
     from dupimg.ui import image_card
+    from dupimg.ui.watermark_dialog import WatermarkDialog
 
     for name in ("question", "critical", "exec"):
         monkeypatch.setattr(QMessageBox, name, forbid(f"show a message box ({name})"))
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", forbid("ask for a folder"))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", forbid("ask for a file"))
+    monkeypatch.setattr(QColorDialog, "getColor", forbid("ask for a colour"))
+    monkeypatch.setattr(WatermarkDialog, "exec", forbid("show the watermark dialog"))
     monkeypatch.setattr(QDesktopServices, "openUrl", forbid("open a file"))
     monkeypatch.setattr(image_card, "subprocess", SimpleNamespace(Popen=forbid("start Explorer")))
 

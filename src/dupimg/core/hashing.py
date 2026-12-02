@@ -103,6 +103,42 @@ def load_upright(
     return upright, *(full_size or (width, height))
 
 
+class UnsupportedForExport(Exception):
+    """The image can be scanned but not re-saved with changes (e.g. an animation)."""
+
+
+@dataclass(frozen=True, slots=True)
+class FullImage:
+    """A full-resolution upright image, with what is needed to save it again."""
+
+    image: Image.Image
+    format: str  # Pillow format name to save as
+    exif: bytes | None  # orientation already reset, since the pixels are upright
+    icc: bytes | None
+
+
+def load_full(path: str | Path) -> FullImage:
+    """Decode an image at full resolution with EXIF rotation applied, for export.
+
+    Unlike `load_upright`, nothing is shrunk. Camera RAW files are developed
+    from the sensor data and come back as JPEG, since RAW cannot be written.
+    """
+    path = Path(path)
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        with rawpy.imread(str(path)) as raw:
+            return FullImage(Image.fromarray(raw.postprocess(use_camera_wb=True)), "JPEG", None, None)
+    with Image.open(path) as img:
+        if getattr(img, "n_frames", 1) > 1:
+            raise UnsupportedForExport("animated images are not exported")
+        source_format = img.format
+        icc = img.info.get("icc_profile")
+        upright = ImageOps.exif_transpose(img)
+        upright.load()
+    exif = upright.getexif()
+    exif.pop(_EXIF_ORIENTATION, None)
+    return FullImage(upright, source_format, exif.tobytes() if exif else None, icc)
+
+
 def perceptual_hash(path: str | Path, data: bytes | None = None) -> tuple[int, int, int]:
     """Return (phash, width, height) with EXIF rotation applied."""
     upright, width, height = load_upright(path, data)
