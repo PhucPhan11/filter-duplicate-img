@@ -13,29 +13,32 @@ from PySide6.QtGui import QDesktopServices, QImage, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QListWidget, QMessageBox, QPushButton, QWidget
 
 from conftest import make_picture
-from dupimg.core.actions import TrashResult
+from dupimg.core.dedupe.actions import TrashResult
 from dupimg.core.ai import models
 from dupimg.core.ai.analysis import Analysis
-from dupimg.core.grouping import build_groups
-from dupimg.core.hashing import HashedImage
-from dupimg.core.pipeline import ScanCancelled, ScanResult
-from dupimg.core.review import ReviewSession
-from dupimg.core.scanner import ImageFile
-from dupimg.core.watermark import ExportResult, WatermarkSettings
-from dupimg.ui import dialogs, image_card, scan_settings, thumbnails
-from dupimg.ui import worker as worker_module
-from dupimg.ui.folder_picker import FolderPicker
-from dupimg.ui.group_list import GroupList
-from dupimg.ui.group_view import GroupView
-from dupimg.ui.image_card import THUMB_SIZE, ImageCard
-from dupimg.ui.scan_progress import ScanProgress
-from dupimg.ui.scan_settings import LabeledSlider, ScanSettings
-from dupimg.ui.summary_bar import SummaryBar
-from dupimg.ui.thumbnails import ThumbnailLoader
-from dupimg.ui import watermark_tab
-from dupimg.ui.watermark_panel import WatermarkPanel
-from dupimg.ui.watermark_tab import WatermarkTab
-from dupimg.ui.worker import ScanWorker
+from dupimg.core.dedupe.grouping import build_groups
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.pipeline import ScanCancelled, ScanResult
+from dupimg.core.dedupe.review import ReviewSession
+from dupimg.core.imaging.scanner import ImageFile
+from dupimg.core.watermark.export import ExportResult
+from dupimg.core.watermark.settings import WatermarkSettings
+from dupimg.ui.common import dialogs, thumbnails
+from dupimg.ui.dedupe import image_card, scan_settings
+from dupimg.ui.dedupe import scan_worker as worker_module
+from dupimg.ui.dedupe.folder_picker import FolderPicker
+from dupimg.ui.dedupe.group_list import GroupList
+from dupimg.ui.dedupe.group_view import GroupView
+from dupimg.ui.dedupe.image_card import THUMB_SIZE, ImageCard
+from dupimg.ui.dedupe.scan_progress import ScanProgress
+from dupimg.ui.common.widgets import LabeledSlider
+from dupimg.ui.dedupe.scan_settings import ScanSettings
+from dupimg.ui.dedupe.summary_bar import SummaryBar
+from dupimg.ui.common.thumbnails import ThumbnailLoader
+from dupimg.ui.watermark import tab as watermark_tab
+from dupimg.ui.watermark.panel import WatermarkPanel
+from dupimg.ui.watermark.tab import WatermarkTab
+from dupimg.ui.dedupe.scan_worker import ScanWorker
 from dupimg.util import human_size
 
 pytestmark = pytest.mark.usefixtures("no_desktop")
@@ -833,7 +836,7 @@ def test_export_writes_every_listed_image_and_remembers_the_settings(qtbot, tab,
 
 
 def test_export_can_be_cancelled_and_locks_the_tab_meanwhile(qtbot, tab, library, monkeypatch, tmp_path):
-    from dupimg.ui import export_worker
+    from dupimg.ui.watermark import export_worker
 
     started = threading.Event()
 
@@ -861,7 +864,7 @@ def test_export_can_be_cancelled_and_locks_the_tab_meanwhile(qtbot, tab, library
 
 
 def test_export_problems_are_reported(qtbot, tab, library, monkeypatch, tmp_path):
-    from dupimg.ui import export_worker
+    from dupimg.ui.watermark import export_worker
 
     reported, errors = [], []
     monkeypatch.setattr(dialogs, "show_failed_exports", lambda _parent, result: reported.append(result))

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..hashing import HashedImage
+from ..imaging.hashing import HashedImage
 from .analyzer import embedding_matrix
 
 # Loosest similarity the UI can ask for; pairs below it are never kept.

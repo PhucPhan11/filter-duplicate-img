@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from ..hashing import HashedImage, load_upright
+from ..imaging.decode import load_upright
+from ..imaging.hashing import HashedImage
 from . import faces_installed
 from .analysis import Analysis
 from .embedding import Embedder

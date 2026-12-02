@@ -14,16 +14,18 @@ import pytest
 from PIL import Image
 
 from conftest import make_picture
-from dupimg.core import actions, hashing, pipeline
-from dupimg.core import cache as cache_module
-from dupimg.core import scanner as scanner_module
-from dupimg.core.cache import HashCache, default_cache_path
-from dupimg.core.grouping import build_groups
-from dupimg.core.hashing import HashedImage, hash_file, load_upright, perceptual_hash
-from dupimg.core.keeper import rank
-from dupimg.core.pipeline import ScanCancelled, run_scan
-from dupimg.core.scanner import ImageFile, scan
-from dupimg.core.structures import BKTree, hamming
+from dupimg.core.dedupe import actions, pipeline
+from dupimg.core.imaging import decode
+from dupimg.core.dedupe import cache as cache_module
+from dupimg.core.imaging import scanner as scanner_module
+from dupimg.core.dedupe.cache import HashCache, default_cache_path
+from dupimg.core.dedupe.grouping import build_groups
+from dupimg.core.imaging.decode import load_upright
+from dupimg.core.imaging.hashing import HashedImage, hash_file, perceptual_hash
+from dupimg.core.dedupe.keeper import rank
+from dupimg.core.dedupe.pipeline import ScanCancelled, run_scan
+from dupimg.core.imaging.scanner import ImageFile, scan
+from dupimg.core.dedupe.structures import BKTree, hamming
 
 
 def names(images) -> set[str]:
@@ -80,7 +82,7 @@ def test_raw_files_are_scanned_and_hashed_from_their_embedded_preview(library, m
 
     # Stand in for LibRaw: the preview is the sideways JPEG, the sensor is bigger.
     preview = library["rotated"].read_bytes()
-    monkeypatch.setattr(hashing, "_raw_preview", lambda source: (io.BytesIO(preview), (6000, 4000)))
+    monkeypatch.setattr(decode, "_raw_preview", lambda source: (io.BytesIO(preview), (6000, 4000)))
     for data in (None, raw.read_bytes()):
         phash, width, height = perceptual_hash(raw, data)
         assert (width, height) == (6000, 4000)
@@ -363,22 +365,22 @@ def jpeg_bytes(image: Image.Image) -> bytes:
 
 @pytest.mark.parametrize("flip", [0, 3, 5, 6])
 def test_raw_reports_its_upright_sensor_size(tmp_path, monkeypatch, flip):
-    thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
-    monkeypatch.setattr(hashing.rawpy, "imread", fake_raw(thumb, flip))
+    thumb = SimpleNamespace(format=decode.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
+    monkeypatch.setattr(decode.rawpy, "imread", fake_raw(thumb, flip))
     assert perceptual_hash(tmp_path / "a.arw")[1:] == ((4000, 6000) if flip in (5, 6) else (6000, 4000))
 
 
 @pytest.mark.parametrize("preview", ["jpeg", "bitmap", "none", "unsupported"])
 def test_raw_matches_its_jpeg_whatever_kind_of_preview_it_has(library, monkeypatch, preview):
     if preview == "jpeg":
-        thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
+        thumb = SimpleNamespace(format=decode.rawpy.ThumbFormat.JPEG, data=jpeg_bytes(make_picture(1)))
     elif preview == "bitmap":
-        thumb = SimpleNamespace(format=hashing.rawpy.ThumbFormat.BITMAP, data=as_array(make_picture(1)))
+        thumb = SimpleNamespace(format=decode.rawpy.ThumbFormat.BITMAP, data=as_array(make_picture(1)))
     elif preview == "none":
-        thumb = hashing.rawpy.LibRawNoThumbnailError()
+        thumb = decode.rawpy.LibRawNoThumbnailError()
     else:
-        thumb = hashing.rawpy.LibRawUnsupportedThumbnailError()
-    monkeypatch.setattr(hashing.rawpy, "imread", fake_raw(thumb))
+        thumb = decode.rawpy.LibRawUnsupportedThumbnailError()
+    monkeypatch.setattr(decode.rawpy, "imread", fake_raw(thumb))
     phash, width, height = perceptual_hash(library["root"] / "a.arw")
     assert (width, height) == (6000, 4000)
     assert hamming(phash, perceptual_hash(library["jpeg"])[0]) <= 6

@@ -27,6 +27,21 @@ There is no linter or formatter configured.
 
 Two layers under `src/dupimg/`, with a hard rule: **`core/` never imports Qt**, so the engine is testable without a display. `ui/` depends on `core/`, never the reverse.
 
+Each layer is split by feature. Package `__init__.py` files re-export nothing: import from the module that defines a name, so monkeypatching in tests reaches the real module.
+
+| Package | Holds |
+|---|---|
+| `core/imaging/` | `scanner` (finding files, `ImageFile`, `file_problem`), `decode` (every image decode: `load_upright`, `load_full`, RAW, HEIC), `hashing` (`HashedImage`, `hash_file`) |
+| `core/dedupe/` | `structures`, `grouping`, `keeper`, `pipeline` (`run_scan`), `cache`, `review` (`ReviewSession`), `actions` (Recycle Bin), `cli` (run by `core/__main__.py`) |
+| `core/ai/` | optional AI analysis |
+| `core/watermark/` | `settings`, `naming`, `render`, `export` |
+| `ui/common/` | `thumbnails`, `dialogs`, `widgets` (`LabeledSlider`) |
+| `ui/dedupe/` | `tab` (`DuplicatesTab`) and its widgets, `scan_worker` |
+| `ui/watermark/` | `tab` (`WatermarkTab`), `panel`, `anchor_picker`, `export_worker` |
+| `ui/main_window.py` | the two tabs, the shared status bar and `ThumbnailLoader` |
+
+`imaging` is shared: `dedupe`, `ai` and `watermark` use it, and it imports none of them (only `Analysis`, for typing).
+
 ### Data flow
 
 `scanner.scan` → `ImageFile(path, size, mtime_ns)` → `pipeline.run_scan` → `HashedImage(file, sha256, phash, width, height, analysis)` → `grouping.build_groups(images, threshold, scene_pairs, scene_similarity)` → `DuplicateGroup(images, kind, max_distance, suggested)` → `actions.remove_from_groups(groups, remove_paths)`.
@@ -37,13 +52,13 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 
 - **SHA-256 is conditional.** `run_scan` only computes a content hash for files that share a byte size with another file; otherwise `HashedImage.sha256` is `None`. A cache entry without a SHA is treated as a miss if the file now needs one.
 - **Every file gets a pHash**, including byte-identical copies. A group's `kind` is `"exact"` only when all members share one non-`None` SHA.
-- **Grouping is transitive** (union-find over a BK-tree of pHashes, both in `core/structures.py`, which `keeper.shots` also uses), so A~B~C can form one group even if A and C exceed the threshold. Threshold 0 still groups different files with an identical pHash.
+- **Grouping is transitive** (union-find over a BK-tree of pHashes, both in `core/dedupe/structures.py`, which `keeper.shots` also uses), so A~B~C can form one group even if A and C exceed the threshold. Threshold 0 still groups different files with an identical pHash.
 - **`DuplicateGroup.images[0]` is the suggested keeper.** Order comes from `keeper.rank` (pixels → lossless extension → file size → oldest mtime → shortest path). `DuplicateGroup.suggested` (from `keeper.suggested_removals`) is the default removal set; `reclaimable` and the UI's default marks use it. For exact/similar groups it is everything but `images[0]`.
 - **Hashing functions must stay top-level and picklable** (`hashing.hash_file`): they run in a `ProcessPoolExecutor` (spawn on Windows). `hash_file` never raises; failures come back in the tuple's error slot and end up in `ScanResult.skipped`, and are not cached.
-- **Below `pipeline._INLINE_LIMIT` files, hashing runs in-process.** Tests monkeypatch this to 0 to exercise the pool, and monkeypatch `pipeline.hash_file` to count calls (which only works on the inline path). Keep both names, and the code that uses them, in `pipeline.py`.
+- **Below `pipeline._INLINE_LIMIT` files, hashing runs in-process.** Tests monkeypatch this to 0 to exercise the pool, and monkeypatch `pipeline.hash_file` to count calls (which only works on the inline path). Keep both names, and the code that uses them, in `core/dedupe/pipeline.py`.
 - **On Windows a pool may have at most 61 processes**, or `ProcessPoolExecutor` raises; `_hash_in_pool` caps it.
-- **Pixel decoding must match between hashing and thumbnails**: both apply `ImageOps.exif_transpose` and use `img.draft` for JPEG speed. `core/hashing.py` registers the HEIC opener as an import side effect; `ui/thumbnails.py` imports it for that reason.
-- **Camera RAW goes through `hashing._raw_preview`** (rawpy): the embedded JPEG preview is hashed and shown, while width/height report the full sensor size. So a RAW and its same-shot JPEG group together, and `keeper.rank` puts the RAW first. Add new formats in `scanner.RAW_EXTENSIONS` / `IMAGE_EXTENSIONS`; all decoding (hashing and thumbnails) goes through `hashing.load_upright`.
+- **Pixel decoding must match between hashing and thumbnails**: both apply `ImageOps.exif_transpose` and use `img.draft` for JPEG speed. `core/imaging/decode.py` registers the HEIC opener as an import side effect; `ui/common/thumbnails.py` imports it for that reason.
+- **Camera RAW goes through `decode._raw_preview`** (rawpy): the embedded JPEG preview is hashed and shown, while width/height report the full sensor size. So a RAW and its same-shot JPEG group together, and `keeper.rank` puts the RAW first. Add new formats in `scanner.RAW_EXTENSIONS` / `IMAGE_EXTENSIONS`; all decoding (hashing and thumbnails) goes through `decode.load_upright`.
 - **Scripts that call `run_scan` on more than `_INLINE_LIMIT` files must be real files with an `if __name__ == "__main__"` guard**, not stdin/heredocs, or the spawned workers crash.
 - **pHash is stored as hex text in SQLite** because it is an unsigned 64-bit value. The cache lives at `%LOCALAPPDATA%\dupimg\cache.db`, keyed by path with size + mtime_ns validation. A file that is not a database is renamed to `cache.db.broken-N` (never deleted) and replaced; an `OperationalError`, such as a locked database, is raised and leaves the file alone.
 
@@ -58,46 +73,50 @@ Scanning/hashing and grouping are deliberately separate steps. `run_scan` is slo
 - **Kind `"scene"`** means the group needed an embedding link (its members span more than one hash-only component). `keeper.rank` with analyses splits a group into shots (same SHA or pHash ≤ `SHOT_DISTANCE`), orders shots by `ai.analysis.scores` (relative to the group, so only compare within one). Inside a shot, `keeper.shots` puts much blurrier copies last and otherwise keeps the old file order, so a RAW stays ahead of its JPEG. `rank` and `suggested_removals` must both use that order, or a shot's only sharp file can be suggested for removal. For scene groups `suggested_removals` keeps the best file of every shot unless it is `REJECT_GAP` worse than the keeper or has a flaw the keeper lacks; if any photo was not analysed, it keeps the best file of every shot.
 - Tests in `tests/test_ai.py` fake the models (`models.missing`, `Embedder.embed`, `analyzer.faces_installed`); one test runs the real models only when they are already downloaded.
 
-### Removal safety invariants (`core/actions.py`)
+### Removal safety invariants (`core/dedupe/actions.py`)
 
 These are enforced in the core, not just the UI, and are covered by tests. Preserve them:
 
 - The only removal path is `send2trash`; there is no permanent delete.
 - A group is skipped entirely unless at least one file *not* marked for removal still has the size and mtime it had when scanned. Existing is not enough: a replaced file may not be a copy.
-- A file whose size or mtime changed since the scan is left alone and reported in `TrashResult.failed`.
+- A file whose size or mtime changed since the scan is left alone and reported in `TrashResult.failed`. Both checks use `scanner.file_problem`.
 
 Tests monkeypatch `actions.send2trash`; do not let tests send real files to the Recycle Bin.
 
-### Watermark export (`core/watermark.py`)
+### Watermark export (`core/watermark/`)
 
-`watermark.collect_images(paths)` (files, plus every image under folders, via `scanner.scan`) → `list[ImageFile]` → `watermark.export_watermarked(files, out_dir, WatermarkSettings)` → `ExportResult(written, failed, cancelled)`. The Watermark tab calls `collect_images` when Export is pressed, so the size/mtime snapshot is taken then. It is independent of scanning; `ReviewSession.kept()` (every scanned image not in `marked`) only feeds the "Watermark kept photos…" shortcut.
+`export.collect_images(paths)` (files, plus every image under folders, via `scanner.scan`) → `list[ImageFile]` → `export.export_watermarked(files, out_dir, WatermarkSettings)` → `ExportResult(written, failed, cancelled)`. `settings` holds `WatermarkSettings`, `settings_problem` and the JSON file; `naming` the file-name templates; `render` the drawing (`apply_watermark`). The Watermark tab calls `collect_images` when Export is pressed, so the size/mtime snapshot is taken then. It is independent of scanning; `ReviewSession.kept()` (every scanned image not in `marked`) only feeds the "Watermark kept photos…" shortcut.
 
-- **Export decodes with `hashing.load_full`, never `load_upright`**: `load_upright` shrinks JPEGs with `draft` and drops EXIF/ICC. `load_full` returns the full-size upright image with EXIF (Orientation removed, as the pixels are now upright), the ICC profile and the format to save as. RAW is developed with `rawpy.postprocess` and saved as JPEG; animations raise `UnsupportedForExport`.
-- **Originals are never written, and no existing file is overwritten**: the target name gets ` (2)`, ` (3)`… and is opened with mode `"x"`; a partial file is deleted if saving fails. A file whose size or mtime changed since the scan is skipped (`actions._problem`), and one failure never stops the batch. An unreadable logo or output folder raises before any file is written.
+- **Export decodes with `decode.load_full`, never `load_upright`**: `load_upright` shrinks JPEGs with `draft` and drops EXIF/ICC. `load_full` returns the full-size upright image with EXIF (Orientation removed, as the pixels are now upright), the ICC profile and the format to save as. RAW is developed with `rawpy.postprocess` and saved as JPEG; animations raise `UnsupportedForExport`.
+- **Originals are never written, and no existing file is overwritten**: the target name gets ` (2)`, ` (3)`… and is opened with mode `"x"`; a partial file is deleted if saving fails. A file whose size or mtime changed since the scan is skipped (`scanner.file_problem`), and one failure never stops the batch. An unreadable logo or output folder raises before any file is written.
 - Copies are named by `render_name(settings.name_template, …)` (tokens in `NAME_TOKENS`; `template_problem` validates, and `export_watermarked` raises `ValueError` on an invalid template before writing anything). `{n}` is `sequence_start` + the file's position in the list, so numbers follow list order even when a file fails; its padding comes from the highest number. `{date}`/`{time}` use `FullImage.taken_at` (EXIF), else mtime. The name still goes through `_target`, so the never-overwrite rule holds for every template. The panel's example uses the same functions.
 - The logo and the text are separate marks, each switched on by `use_logo` / `use_text` and with its own `*_opacity`, `*_anchor` and `*_margin`. `apply_watermark` draws each on its own small layer, faded by its opacity, and stacks marks that share an anchor (logo above text, using the first one's margin). Sizes and margins are fractions of the photo's shorter side, so the panel's small preview matches the full-size export. `settings_problem` is the one place that says whether the ticked marks are usable; the panel and `export_watermarked` both use it.
 - Settings and the last output folder are saved as JSON at `%LOCALAPPDATA%\dupimg\watermark.json`; invalid values fall back to defaults one field at a time. `_upgrade` reads files from before the marks were separate (shared `opacity`/`anchor`/`margin`, no `use_*`): keep it when renaming fields.
 
-### Review state (`core/review.py`)
+### Review state (`core/dedupe/review.py`)
 
 `ReviewSession` owns all review state and has no Qt, so `tests/test_review.py` covers it: `images` (hashes from the last scan), `_scene_pairs`, `groups` (derived), `marked` (paths currently marked for removal), and `_overrides` (the user's explicit keep/remove choices). `regroup()` rebuilds `groups` and recomputes `marked` from keeper defaults plus `_overrides`, which is how user choices survive a threshold change. `regroup()` and `set_removed()` guarantee no group ends up fully marked. With `use_ai` off, `regroup()` strips `analysis` and ignores scene pairs, so grouping and ranking are exactly the hash-only behaviour. `load()` and `forget()` leave `groups` and `marked` as they were until the next `regroup()`.
 
 ### UI (`ui/`)
 
-`MainWindow` is a `QTabWidget`: "Find duplicates" (the widgets below, connected to the `ReviewSession`; it runs scans) and "Watermark" (`WatermarkTab`, which owns its image list, settings and export, and only reports status messages through its `status` signal). `_regroup()` notes the selected group before it calls `ReviewSession.regroup()`, and updates `GroupList` only afterwards, because changing the list can already show a group. The other widgets do not know about each other:
+`MainWindow` (`ui/main_window.py`) only holds the tabs: it owns the `ThumbnailLoader` both tabs share, shows their `status(message, timeout)` signals in the status bar, forwards `DuplicatesTab.watermark_requested` (the kept paths) to `WatermarkTab.set_images`, and calls each tab's `shutdown()` on close.
+
+`DuplicatesTab` (`ui/dedupe/tab.py`) connects its widgets to the `ReviewSession` and runs scans. `_regroup()` notes the selected group before it calls `ReviewSession.regroup()`, and updates `GroupList` only afterwards, because changing the list can already show a group. Its widgets in `ui/dedupe/` do not know about each other:
 
 - `folder_picker.py`: the folder list and its buttons.
-- `scan_settings.py`: threshold, AI checkbox and scene similarity. `LabeledSlider` updates its label during a drag but only reports the new value on release.
+- `scan_settings.py`: threshold, AI checkbox and scene similarity, using `ui/common/widgets.py`'s `LabeledSlider`, which updates its label during a drag but only reports the new value on release.
 - `scan_progress.py` and `summary_bar.py`: the progress bar, and the bottom bar with the totals, the "Watermark kept photos…" shortcut and the Recycle Bin button.
-- `watermark_tab.py` (image list with lazy thumbnails, drag & drop, output folder, Export/Cancel) and `watermark_panel.py` (the settings form and live preview).
 - `group_list.py`, `group_view.py` and `image_card.py`: the groups on the left, the selected group on the right, and one image in it.
-- `dialogs.py`: every message box. Replace its functions to drive the window in a script.
+
+`WatermarkTab` (`ui/watermark/tab.py`) owns its image list (lazy thumbnails, drag & drop), output folder and Export/Cancel; `panel.py` is the settings form and live preview, with `anchor_picker.py`'s 3 × 3 position grid for each mark.
+
+`ui/common/dialogs.py` holds every message box. Replace its functions to drive the window in a script.
 
 Background work:
 
-- `ui/worker.py` `ScanWorker` (QThread) runs `run_scan` and opens the `HashCache` inside the thread, since SQLite connections are thread-bound.
-- `ui/export_worker.py` `ExportWorker` (QThread) runs `export_watermarked` for the Watermark tab; while it runs, the tab is locked and its Export button cancels it. Scanning on the other tab is not blocked.
-- `ui/thumbnails.py` `ThumbnailLoader.get(path, size)` returns a pixmap if cached, otherwise `None` and later emits `loaded(path, size)`; a null pixmap means the image could not be decoded. `clear()` runs after every scan because files may have changed; results that were still being decoded are recognised by their generation and ignored. `GroupList` only requests icons for rows currently on screen.
+- `ui/dedupe/scan_worker.py` `ScanWorker` (QThread) runs `run_scan` and opens the `HashCache` inside the thread, since SQLite connections are thread-bound.
+- `ui/watermark/export_worker.py` `ExportWorker` (QThread) runs `export_watermarked` for the Watermark tab; while it runs, the tab is locked and its Export button cancels it. Scanning on the other tab is not blocked.
+- `ui/common/thumbnails.py` `ThumbnailLoader.get(path, size)` returns a pixmap if cached, otherwise `None` and later emits `loaded(path, size)`; a null pixmap means the image could not be decoded. `clear()` runs after every scan because files may have changed; results that were still being decoded are recognised by their generation and ignored. `GroupList` only requests icons for rows currently on screen.
 
 ### Tests
 

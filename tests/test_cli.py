@@ -9,12 +9,12 @@ from pathlib import Path
 import pytest
 
 from conftest import make_picture
-from dupimg.core import __main__ as cli
+from dupimg.core.dedupe import cli
 from dupimg.core.ai.analysis import Analysis
-from dupimg.core.cache import default_cache_path
-from dupimg.core.hashing import HashedImage
-from dupimg.core.pipeline import ScanResult
-from dupimg.core.scanner import ImageFile
+from dupimg.core.dedupe.cache import default_cache_path
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.pipeline import ScanResult
+from dupimg.core.imaging.scanner import ImageFile
 
 
 @pytest.fixture
@@ -120,3 +120,12 @@ def test_vietnamese_file_names_print_in_any_output_encoding(tmp_path, encoding, 
     assert done.returncode == 0, done.stderr.decode(encoding, "replace")
     output = done.stdout.decode(encoding)
     assert shown in output and "1 group," in output
+
+
+def test_python_dash_m_dupimg_core_runs_the_cli(monkeypatch):
+    import runpy
+
+    ran = []
+    monkeypatch.setattr(cli, "main", lambda: ran.append(True))
+    runpy.run_module("dupimg.core", run_name="__main__")
+    assert ran == [True]

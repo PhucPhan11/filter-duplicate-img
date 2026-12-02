@@ -15,15 +15,16 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QListWidget, QP
 
 from conftest import make_picture
 from dupimg.__main__ import main
-from dupimg.core import actions
+from dupimg.core.dedupe import actions
 from dupimg.core.ai import models
 from dupimg.core.ai.analysis import Analysis
-from dupimg.core.hashing import HashedImage
-from dupimg.core.pipeline import ScanCancelled, ScanResult
-from dupimg.core.scanner import ImageFile
-from dupimg.ui import dialogs, scan_settings
-from dupimg.ui import worker as worker_module
-from dupimg.ui.image_card import THUMB_SIZE, ImageCard
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.pipeline import ScanCancelled, ScanResult
+from dupimg.core.imaging.scanner import ImageFile
+from dupimg.ui.common import dialogs
+from dupimg.ui.dedupe import scan_settings
+from dupimg.ui.dedupe import scan_worker as worker_module
+from dupimg.ui.dedupe.image_card import THUMB_SIZE, ImageCard
 from dupimg.ui.main_window import MainWindow
 
 pytestmark = pytest.mark.usefixtures("no_desktop")
@@ -73,29 +74,29 @@ def button(window: MainWindow, text: str) -> QPushButton:
 
 
 def totals(window: MainWindow) -> str:
-    return window._summary.findChild(QLabel).text()
+    return window._duplicates._summary.findChild(QLabel).text()
 
 
 def cards(window: MainWindow) -> dict[str, ImageCard]:
-    return {card.path.name: card for card in window._group_view._cards.values()}
+    return {card.path.name: card for card in window._duplicates._group_view._cards.values()}
 
 
 def marked(window: MainWindow) -> set[str]:
-    return {path.name for path in window._session.marked}
+    return {path.name for path in window._duplicates._session.marked}
 
 
 def choose_folder(window: MainWindow, folder) -> None:
-    window._folder_picker.findChild(QListWidget).addItem(str(folder))
+    window._duplicates._folder_picker.findChild(QListWidget).addItem(str(folder))
 
 
 def wait_for_scan(qtbot, window: MainWindow) -> None:
-    qtbot.waitUntil(lambda: window._worker is None, timeout=20000)
+    qtbot.waitUntil(lambda: window._duplicates._worker is None, timeout=20000)
 
 
 def scan(qtbot, window: MainWindow, folder="photos") -> None:
-    if not window._folder_picker.folders():
+    if not window._duplicates._folder_picker.folders():
         choose_folder(window, folder)
-    window._scan_button.click()
+    window._duplicates._scan_button.click()
     wait_for_scan(qtbot, window)
 
 
@@ -105,7 +106,7 @@ def scan_fake(qtbot, window: MainWindow, monkeypatch, result: ScanResult) -> Non
 
 
 def set_threshold(window: MainWindow, value: int) -> None:
-    window._settings._threshold._slider.setValue(value)
+    window._duplicates._settings._threshold._slider.setValue(value)
 
 
 # --- scanning --------------------------------------------------------------
@@ -128,27 +129,27 @@ def test_filling_the_group_list_after_a_scan_raises_no_error(qtbot, window, monk
     photos = [photo(Path(f"{index}-{copy}.jpg"), 1024, index * 0x0101_0101_0101) for index in range(count) for copy in "ab"]
     set_threshold(window, 0)
     scan_fake(qtbot, window, monkeypatch, ScanResult(photos))
-    assert window._group_list.count() == count
+    assert window._duplicates._group_list.count() == count
     scan_fake(qtbot, window, monkeypatch, ScanResult(photos[:4]))
-    assert window._group_list.count() == 2
+    assert window._duplicates._group_list.count() == 2
 
 
 def test_cancelled_scan_keeps_the_last_review_and_frees_the_controls(qtbot, window, monkeypatch):
     scan_fake(qtbot, window, monkeypatch, two_pairs())
     slow = SlowScan()
     monkeypatch.setattr(worker_module, "run_scan", slow)
-    window._scan_button.click()
+    window._duplicates._scan_button.click()
     assert slow.started.wait(5)
     qtbot.waitUntil(lambda: window.statusBar().currentMessage() == "Found 5 images…")
-    assert window._progress.isVisible() and not window._folder_picker.isEnabled()
-    assert not window._settings._ai_box.isEnabled() and not window._settings._threshold._slider.isEnabled()
+    assert window._duplicates._progress.isVisible() and not window._duplicates._folder_picker.isEnabled()
+    assert not window._duplicates._settings._ai_box.isEnabled() and not window._duplicates._settings._threshold._slider.isEnabled()
 
     button(window, "Cancel").click()
-    assert not window._scan_button.isEnabled()  # cannot be cancelled twice
+    assert not window._duplicates._scan_button.isEnabled()  # cannot be cancelled twice
     wait_for_scan(qtbot, window)
     assert slow.cancelled and window.statusBar().currentMessage() == "Scan cancelled."
-    assert window._scan_button.text() == "Scan" and window._scan_button.isEnabled()
-    assert not window._progress.isVisible() and window._folder_picker.isEnabled()
+    assert window._duplicates._scan_button.text() == "Scan" and window._duplicates._scan_button.isEnabled()
+    assert not window._duplicates._progress.isVisible() and window._duplicates._folder_picker.isEnabled()
     assert marked(window) == {"b.jpg", "d.jpg"}
 
 
@@ -158,7 +159,7 @@ def test_files_cannot_be_removed_while_a_new_scan_is_running(qtbot, window, monk
     assert trash.isEnabled()
     slow = SlowScan(two_pairs())
     monkeypatch.setattr(worker_module, "run_scan", slow)
-    window._scan_button.click()
+    window._duplicates._scan_button.click()
     assert slow.started.wait(5)
     assert not trash.isEnabled()
     slow.release.set()
@@ -184,9 +185,9 @@ def test_closing_the_window_stops_a_running_scan(qtbot, window, monkeypatch):
     slow = SlowScan()
     monkeypatch.setattr(worker_module, "run_scan", slow)
     choose_folder(window, "photos")
-    window._scan_button.click()
+    window._duplicates._scan_button.click()
     assert slow.started.wait(5)
-    worker = window._worker
+    worker = window._duplicates._worker
     assert window.close()
     assert slow.cancelled and worker.isFinished()
 
@@ -195,11 +196,11 @@ def test_scan_without_a_folder_asks_for_one(qtbot, window, monkeypatch):
     scanned = []
     monkeypatch.setattr(worker_module, "run_scan", lambda folders, *_args, **_kwargs: scanned.append(folders) or ScanResult())
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: "")
-    window._scan_button.click()
-    assert window._worker is None and scanned == []
+    window._duplicates._scan_button.click()
+    assert window._duplicates._worker is None and scanned == []
 
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: "C:/photos")
-    window._scan_button.click()
+    window._duplicates._scan_button.click()
     wait_for_scan(qtbot, window)
     assert scanned == [["C:/photos"]]
 
@@ -215,7 +216,7 @@ def test_ai_scan_starts_only_if_the_model_download_is_accepted(qtbot, window, mo
     monkeypatch.setattr(worker_module, "run_scan", record)
     monkeypatch.setattr(models, "missing", lambda: [models.CLIP])
     monkeypatch.setattr(dialogs, "confirm_model_download", lambda _parent, missing: asked.append(missing) or accepted)
-    window._settings._ai_box.setChecked(True)
+    window._duplicates._settings._ai_box.setChecked(True)
     scan(qtbot, window)
     assert asked == [[models.CLIP]] and scans == ([True] if accepted else [])
 
@@ -245,7 +246,7 @@ def test_rescan_shows_the_new_picture_of_a_changed_file(qtbot, window, tmp_path)
 
 def test_choices_and_the_selected_group_survive_a_threshold_change(qtbot, window, monkeypatch):
     scan_fake(qtbot, window, monkeypatch, two_pairs())
-    window._group_list.setCurrentRow(1)
+    window._duplicates._group_list.setCurrentRow(1)
     assert set(cards(window)) == {"c.jpg", "d.jpg"}
     cards(window)["d.jpg"]._toggle.click()
     assert marked(window) == {"b.jpg"} and totals(window).startswith("2 groups · 1 file marked")
@@ -253,7 +254,7 @@ def test_choices_and_the_selected_group_survive_a_threshold_change(qtbot, window
     set_threshold(window, 2)
     assert set(cards(window)) == {"c.jpg", "d.jpg"} and marked(window) == {"b.jpg"}
     set_threshold(window, 16)  # both pairs join
-    assert window._group_list.count() == 1 and marked(window) == {"b.jpg", "c.jpg"}
+    assert window._duplicates._group_list.count() == 1 and marked(window) == {"b.jpg", "c.jpg"}
     assert not cards(window)["d.jpg"]._toggle.isChecked()
 
 
@@ -275,22 +276,22 @@ def test_keep_all_changes_only_the_group_on_screen(qtbot, window, monkeypatch):
 
 def test_late_signals_are_ignored_when_no_group_is_selected(qtbot, window, monkeypatch):
     scan_fake(qtbot, window, monkeypatch, two_pairs())
-    window._group_list.setCurrentRow(-1)
-    window._group_view.remove_toggled.emit(A, True)
-    window._group_view.keep_all_requested.emit()
+    window._duplicates._group_list.setCurrentRow(-1)
+    window._duplicates._group_view.remove_toggled.emit(A, True)
+    window._duplicates._group_view.keep_all_requested.emit()
     assert marked(window) == {"b.jpg", "d.jpg"}
 
 
 def test_settings_do_nothing_before_the_first_scan(window):
     set_threshold(window, 3)
-    window._settings._ai_box.setChecked(True)
-    assert window._settings._scene.isVisible()
+    window._duplicates._settings._ai_box.setChecked(True)
+    assert window._duplicates._settings._scene.isVisible()
     assert totals(window) == "" and window.statusBar().currentMessage() == ""
 
 
 def test_ai_option_asks_for_a_new_scan_when_the_photos_were_not_analysed(qtbot, window, monkeypatch):
     scan_fake(qtbot, window, monkeypatch, two_pairs())
-    window._settings._ai_box.setChecked(True)
+    window._duplicates._settings._ai_box.setChecked(True)
     assert "Press Scan again" in window.statusBar().currentMessage()
     assert totals(window).startswith("2 groups")
 
@@ -298,17 +299,17 @@ def test_ai_option_asks_for_a_new_scan_when_the_photos_were_not_analysed(qtbot, 
 def test_ai_option_and_scene_slider_change_the_groups(qtbot, window, monkeypatch):
     result = ScanResult([photo(A, 4096, 0, 5.0), photo(B, 2048, 0xFFFF_FFFF, 6.0)], scene_pairs=[(A, B, 0.95)])
     monkeypatch.setattr(models, "missing", lambda: [])
-    window._settings._ai_box.setChecked(True)
+    window._duplicates._settings._ai_box.setChecked(True)
     scan_fake(qtbot, window, monkeypatch, result)
-    assert [group.kind for group in window._session.groups] == ["scene"]
-    assert window._session.groups[0].keeper.file.path == B
+    assert [group.kind for group in window._duplicates._session.groups] == ["scene"]
+    assert window._duplicates._session.groups[0].keeper.file.path == B
 
-    window._settings._scene._slider.setValue(96)
+    window._duplicates._settings._scene._slider.setValue(96)
     assert totals(window) == "No duplicate groups."
-    window._settings._scene._slider.setValue(90)
+    window._duplicates._settings._scene._slider.setValue(90)
     assert totals(window).startswith("1 group")
-    window._settings._ai_box.setChecked(False)
-    assert totals(window) == "No duplicate groups." and not window._settings._scene.isVisible()
+    window._duplicates._settings._ai_box.setChecked(False)
+    assert totals(window) == "No duplicate groups." and not window._duplicates._settings._scene.isVisible()
 
 
 # --- removal ---------------------------------------------------------------
@@ -318,7 +319,7 @@ def test_declining_removal_changes_nothing(qtbot, window, library, monkeypatch):
     asked = []
     monkeypatch.setattr(dialogs, "confirm_removal", lambda _parent, count, size: asked.append((count, size)) and False)
     scan(qtbot, window, library["root"])
-    expected = (4, sum(path.stat().st_size for path in window._session.marked))
+    expected = (4, sum(path.stat().st_size for path in window._duplicates._session.marked))
     button(window, "Move to Recycle Bin").click()  # conftest fails the test if the Recycle Bin is used
     assert asked == [expected] and len(marked(window)) == 4
 
@@ -335,7 +336,7 @@ def test_partly_failed_removal_reports_the_failure_and_updates_the_review(qtbot,
     monkeypatch.setattr(dialogs, "confirm_removal", lambda *_: True)
     monkeypatch.setattr(dialogs, "show_failed_removals", lambda _parent, result: reports.append(result.failed))
     scan(qtbot, window, library["root"])
-    expected = set(window._session.marked) - {library["resized"]}
+    expected = set(window._duplicates._session.marked) - {library["resized"]}
     button(window, "Move to Recycle Bin").click()
     assert set(sent) == expected and reports == [[(library["resized"], "in use")]]
     assert window.statusBar().currentMessage() == "Moved 3 files to the Recycle Bin."
@@ -395,7 +396,7 @@ def test_watermark_kept_photos_opens_them_in_the_watermark_tab(qtbot, window, li
     cards(window)["copy.png"]._toggle.click()  # keep one of the suggested removals
     shortcut.click()
     assert window._tabs.currentWidget() is window._watermark
-    kept = {image.file.path for image in window._session.images} - window._session.marked
+    kept = {image.file.path for image in window._duplicates._session.images} - window._duplicates._session.marked
     assert set(window._watermark.paths()) == kept
     assert library["copy"] in kept and library["resized"] not in kept
 

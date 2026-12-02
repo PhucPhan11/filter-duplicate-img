@@ -10,7 +10,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # must be set before Qt is imported
 import pytest
 from PIL import Image, ImageDraw
 
-from dupimg.core import actions
+from dupimg.core.dedupe import actions
 from dupimg.core.ai import models
 
 REAL_MODELS_DIR = models.models_dir()
@@ -45,7 +45,7 @@ def no_desktop(monkeypatch):
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QColorDialog, QFileDialog, QMessageBox
 
-    from dupimg.ui import image_card
+    from dupimg.ui.dedupe import image_card
 
     for name in ("question", "critical", "exec"):
         monkeypatch.setattr(QMessageBox, name, forbid(f"show a message box ({name})"))

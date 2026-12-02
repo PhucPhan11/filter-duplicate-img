@@ -70,5 +70,13 @@ uv run --extra ai pytest --cov    # with coverage, which must be above 95% (need
 
 ## Layout
 
-- `src/dupimg/core/` scanning, hashing, cache, grouping, keeper ranking, Recycle Bin action, watermark export (no GUI imports)
-- `src/dupimg/ui/` PySide6 window with the duplicates and watermark tabs, group list, review pane, background scan, export and thumbnail loading
+`src/dupimg/core/` is the engine and never imports the GUI; `src/dupimg/ui/` is the PySide6 window. Each is split by feature:
+
+- `core/imaging/` finding image files, decoding them (HEIC, camera RAW, EXIF rotation) and hashing them
+- `core/dedupe/` grouping, keeper ranking, the scan pipeline and its cache, review state, the Recycle Bin action and the command-line preview
+- `core/ai/` the optional AI analysis
+- `core/watermark/` watermark settings, file naming, drawing and export
+- `ui/common/` thumbnails, message boxes and shared widgets
+- `ui/dedupe/` the Find duplicates tab
+- `ui/watermark/` the Watermark tab
+- `ui/main_window.py` the window holding both tabs

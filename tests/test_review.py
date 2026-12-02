@@ -3,10 +3,10 @@ from pathlib import Path
 import pytest
 
 from dupimg.core.ai.analysis import Analysis
-from dupimg.core.hashing import HashedImage
-from dupimg.core.pipeline import ScanResult
-from dupimg.core.review import ReviewSession
-from dupimg.core.scanner import ImageFile
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.pipeline import ScanResult
+from dupimg.core.dedupe.review import ReviewSession
+from dupimg.core.imaging.scanner import ImageFile
 
 A, B, C, D = (Path(name) for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"))
 

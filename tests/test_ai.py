@@ -7,11 +7,11 @@ import pytest
 from PIL import Image, ImageFilter
 
 from dupimg.core.ai.analysis import Analysis, reasons, scores
-from dupimg.core.cache import HashCache
-from dupimg.core.grouping import build_groups
-from dupimg.core.hashing import HashedImage
-from dupimg.core.keeper import rank, suggested_removals
-from dupimg.core.scanner import ImageFile
+from dupimg.core.dedupe.cache import HashCache
+from dupimg.core.dedupe.grouping import build_groups
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.keeper import rank, suggested_removals
+from dupimg.core.imaging.scanner import ImageFile
 
 from conftest import make_picture
 
@@ -19,7 +19,7 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("onnxruntime")
 
 from dupimg.core.ai import analyzer, embedding, models, quality, scenes  # noqa: E402
-from dupimg.core import pipeline  # noqa: E402
+from dupimg.core.dedupe import pipeline  # noqa: E402
 
 
 def names(images) -> list[str]:

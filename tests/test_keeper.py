@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 
 from dupimg.core.ai.analysis import REJECT_GAP, Analysis, assess
-from dupimg.core.hashing import HashedImage
-from dupimg.core.keeper import rank, shots, suggested_removals
-from dupimg.core.scanner import ImageFile
+from dupimg.core.imaging.hashing import HashedImage
+from dupimg.core.dedupe.keeper import rank, shots, suggested_removals
+from dupimg.core.imaging.scanner import ImageFile
 
 # pHashes far enough apart to be different shots.
 SHOT_A, SHOT_B = 0, 0xFFFF

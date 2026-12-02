@@ -7,18 +7,15 @@ import pytest
 from PIL import Image, ImageChops, ImageCms
 
 from conftest import make_picture
-from dupimg.core import hashing, watermark
-from dupimg.core.hashing import UnsupportedForExport, load_full
-from dupimg.core.scanner import ImageFile
-from dupimg.core.watermark import (
-    ANCHORS,
-    WatermarkSettings,
-    apply_watermark,
-    collect_images,
-    export_watermarked,
-    render_name,
-    template_problem,
-)
+from dupimg.core.imaging import decode
+from dupimg.core.watermark import render
+from dupimg.core.watermark import settings as wm_settings
+from dupimg.core.imaging.decode import UnsupportedForExport, load_full
+from dupimg.core.imaging.scanner import ImageFile
+from dupimg.core.watermark.export import collect_images, export_watermarked
+from dupimg.core.watermark.naming import render_name, template_problem
+from dupimg.core.watermark.render import apply_watermark
+from dupimg.core.watermark.settings import ANCHORS, WatermarkSettings
 
 RED = (255, 0, 0, 255)
 
@@ -125,7 +122,7 @@ def test_text_wider_than_the_photo_is_cut_off_not_an_error():
     ],
 )
 def test_settings_problems(settings, problem):
-    assert watermark.settings_problem(settings) == problem
+    assert wm_settings.settings_problem(settings) == problem
 
 
 def test_export_with_nothing_to_draw_stops_before_it_starts(library, tmp_path):
@@ -188,8 +185,8 @@ def test_load_full_develops_raw_files_as_jpeg(tmp_path, monkeypatch):
         def postprocess(self, **_kwargs):
             return developed
 
-    monkeypatch.setattr(hashing.rawpy, "imread", lambda _path: FakeRaw())
-    monkeypatch.setattr(hashing.Image, "fromarray", lambda array: array)  # numpy is only in the AI extra
+    monkeypatch.setattr(decode.rawpy, "imread", lambda _path: FakeRaw())
+    monkeypatch.setattr(decode.Image, "fromarray", lambda array: array)  # numpy is only in the AI extra
     full = load_full(tmp_path / "shot.CR2")
     assert (full.format, full.image.size) == ("JPEG", (300, 200))
 
@@ -321,65 +318,65 @@ def test_settings_round_trip():
         use_logo=True, logo_path="C:/logo.png", logo_opacity=0.5, logo_anchor="top-left",
         use_text=False, text="© me", text_opacity=0.9, text_anchor="bottom-center", text_margin=0.05,
     )  # fmt: skip
-    watermark.save_settings(chosen, Path("D:/export"))
-    assert watermark.load_settings() == (chosen, Path("D:/export"))
+    wm_settings.save_settings(chosen, Path("D:/export"))
+    assert wm_settings.load_settings() == (chosen, Path("D:/export"))
 
 
 def test_missing_or_corrupt_settings_fall_back_to_defaults():
-    assert watermark.load_settings() == (WatermarkSettings(), None)
-    path = watermark.settings_path()
+    assert wm_settings.load_settings() == (WatermarkSettings(), None)
+    path = wm_settings.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json")
-    assert watermark.load_settings() == (WatermarkSettings(), None)
+    assert wm_settings.load_settings() == (WatermarkSettings(), None)
     path.write_text("[1, 2]")
-    assert watermark.load_settings() == (WatermarkSettings(), None)
+    assert wm_settings.load_settings() == (WatermarkSettings(), None)
 
 
 def test_invalid_settings_values_are_replaced_one_by_one():
-    path = watermark.settings_path()
+    path = wm_settings.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "use_logo": "yes", "use_text": True, "text": 5, "logo_opacity": 1, "text_anchor": "nowhere",
         "jpeg_quality": True, "logo_path": 3, "output_dir": "",
     }  # fmt: skip
     path.write_text(json.dumps(data))
-    settings, out_dir = watermark.load_settings()
+    settings, out_dir = wm_settings.load_settings()
     assert settings == WatermarkSettings(logo_opacity=1.0)
     assert out_dir is None
 
 
 def test_settings_from_before_separate_marks_still_load():
-    path = watermark.settings_path()
+    path = wm_settings.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     old = {"logo_path": "C:/logo.png", "text": "© me", "opacity": 0.5, "anchor": "top-left", "margin": 0.04}
     path.write_text(json.dumps(old))
-    settings, _out_dir = watermark.load_settings()
+    settings, _out_dir = wm_settings.load_settings()
     assert (settings.use_logo, settings.use_text) == (True, True)
     assert (settings.logo_opacity, settings.text_opacity) == (0.5, 0.5)
     assert (settings.logo_anchor, settings.text_anchor) == ("top-left", "top-left")
     assert (settings.logo_margin, settings.text_margin) == (0.04, 0.04)
 
     path.write_text(json.dumps({"logo_path": "C:/logo.png", "text": ""}))  # a logo only
-    assert watermark.load_settings()[0].use_text is False
+    assert wm_settings.load_settings()[0].use_text is False
     path.write_text(json.dumps({"logo_path": None, "text": ""}))  # nothing chosen yet
-    settings = watermark.load_settings()[0]
+    settings = wm_settings.load_settings()[0]
     assert (settings.use_logo, settings.use_text) == (False, True)
 
 
 def test_text_is_drawn_even_without_arial(monkeypatch):
-    real_truetype = watermark.ImageFont.truetype
+    real_truetype = render.ImageFont.truetype
 
     def no_arial(font, *args, **kwargs):
         if font == "arial.ttf":
             raise OSError("cannot open resource")
         return real_truetype(font, *args, **kwargs)  # load_default uses this for its built-in font
 
-    monkeypatch.setattr(watermark.ImageFont, "truetype", no_arial)
-    watermark._font.cache_clear()
+    monkeypatch.setattr(render.ImageFont, "truetype", no_arial)
+    render._font.cache_clear()
     try:
         out = apply_watermark(Image.new("RGB", (400, 300), "black"), WatermarkSettings(text="hi", text_opacity=1.0))
     finally:
-        watermark._font.cache_clear()
+        render._font.cache_clear()
     assert out.getbbox() is not None
 
 
@@ -450,5 +447,5 @@ def test_date_comes_from_exif_or_else_the_modified_time(tmp_path):
 
 def test_naming_settings_are_remembered():
     chosen = WatermarkSettings(text="x", name_template="{date}_{n}", sequence_start=42)
-    watermark.save_settings(chosen, None)
-    assert watermark.load_settings() == (chosen, None)
+    wm_settings.save_settings(chosen, None)
+    assert wm_settings.load_settings() == (chosen, None)
