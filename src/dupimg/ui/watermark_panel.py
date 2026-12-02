@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
@@ -10,6 +11,7 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -22,11 +24,23 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.hashing import load_upright
-from ..core.watermark import ANCHORS, WatermarkSettings, apply_watermark, load_logo
+from ..core.watermark import (
+    ANCHORS,
+    NAME_TOKENS,
+    WatermarkSettings,
+    apply_watermark,
+    load_logo,
+    output_suffix,
+    render_name,
+    taken_or_modified,
+    template_problem,
+)
 from .scan_settings import LabeledSlider
 from .thumbnails import to_qimage
 
 PREVIEW_SIZE = 420
+NAME_PRESETS = ("{name}", "{name}_wm", "{date}_{n}", "{folder}_{n}", "{date}_{time}_{name}")
+_EXAMPLE_SOURCE = Path("Photos/IMG_1234.jpg")  # shown when no image is previewed
 
 
 class WatermarkPanel(QWidget):
@@ -40,6 +54,9 @@ class WatermarkPanel(QWidget):
         self._logo: Image.Image | None = None
         self._logo_error = ""
         self._photo: Image.Image | None = None
+        self._photo_path: Path | None = None
+        self._photo_time: datetime | None = None
+        self._count = 1  # how many images will be exported, for the padding of {n}
 
         self._logo_edit = QLineEdit(settings.logo_path or "")
         self._logo_edit.setPlaceholderText("No logo")
@@ -68,6 +85,20 @@ class WatermarkPanel(QWidget):
         self._quality.setValue(settings.jpeg_quality)
         self._quality.setMaximumWidth(80)
         self._quality.setToolTip("Used for JPEG, WebP and HEIC files.")
+        self._name_box = QComboBox()
+        self._name_box.setEditable(True)
+        self._name_box.addItems(NAME_PRESETS)
+        self._name_box.setCurrentText(settings.name_template)
+        self._name_box.setMinimumWidth(200)
+        self._name_box.setToolTip(
+            "Name of each copy. Mix your own text with:\n"
+            + "\n".join(f"{{{token}}}  {meaning}" for token, meaning in NAME_TOKENS.items())
+        )
+        self._start = QSpinBox()
+        self._start.setRange(0, 99999)
+        self._start.setValue(settings.sequence_start)
+        self._start.setToolTip("The number {n} gives the first image.")
+        self._example = QLabel()
         self._preview = QLabel()
         self._preview.setFixedSize(PREVIEW_SIZE, PREVIEW_SIZE)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -77,6 +108,7 @@ class WatermarkPanel(QWidget):
         self._connect()
         self._show_color()
         self._reload_logo()
+        self._show_example()
 
     # --- results -----------------------------------------------------------
 
@@ -91,6 +123,8 @@ class WatermarkPanel(QWidget):
             anchor=ANCHORS[max(0, self._anchors.checkedId())],
             margin=self._margin.value() / 100,
             jpeg_quality=self._quality.value(),
+            name_template=self._name_box.currentText(),
+            sequence_start=self._start.value(),
         )
 
     def problem(self) -> str:
@@ -99,11 +133,11 @@ class WatermarkPanel(QWidget):
             return self._logo_error
         if self.settings().is_empty:
             return "Choose a logo or type some text."
-        return ""
+        return template_problem(self._name_box.currentText())
 
     def set_preview(self, path: Path | None) -> None:
-        """Show the watermark on this photo (or nothing, for None)."""
-        self._photo = None
+        """Show the watermark on this photo (or nothing, for None), and name it in the example."""
+        self._photo, self._photo_path, self._photo_time = None, path, None
         if path is not None:
             try:
                 self._photo = load_upright(path, min_size=(PREVIEW_SIZE, PREVIEW_SIZE))[0]
@@ -111,7 +145,17 @@ class WatermarkPanel(QWidget):
                 pass
             else:
                 self._photo.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
+            try:
+                self._photo_time = taken_or_modified(self._photo.info.get("taken_at") if self._photo else None, path)
+            except OSError:
+                pass
         self._show_preview()
+        self._show_example()
+
+    def set_count(self, count: int) -> None:
+        """How many images will be exported, so the example pads {n} the same way."""
+        self._count = max(count, 1)
+        self._show_example()
 
     # --- building ----------------------------------------------------------
 
@@ -152,6 +196,12 @@ class WatermarkPanel(QWidget):
         form.addRow("Position:", self._anchor_box)
         form.addRow("", self._margin)
         form.addRow("JPEG quality:", self._quality)
+        name_row = QHBoxLayout()
+        name_row.addWidget(self._name_box, 1)
+        name_row.addWidget(QLabel("Start at:"))
+        name_row.addWidget(self._start)
+        form.addRow("File names:", name_row)
+        form.addRow("", self._example)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -165,6 +215,8 @@ class WatermarkPanel(QWidget):
         self._text_edit.textChanged.connect(self._on_change)
         self._anchors.idClicked.connect(self._on_change)
         self._quality.valueChanged.connect(self.changed)
+        self._name_box.currentTextChanged.connect(self._on_names_changed)
+        self._start.valueChanged.connect(self._on_names_changed)
         for slider in (self._logo_scale, self._text_size, self._opacity, self._margin):
             slider.value_changed.connect(self._on_change)
 
@@ -213,3 +265,17 @@ class WatermarkPanel(QWidget):
             return
         marked = apply_watermark(self._photo, self.settings(), self._logo)
         self._preview.setPixmap(QPixmap.fromImage(to_qimage(marked)))
+
+    def _on_names_changed(self) -> None:
+        self._show_example()
+        self.changed.emit()
+
+    def _show_example(self) -> None:
+        template = self._name_box.currentText()
+        if template_problem(template):
+            self._example.setText("")
+            return
+        source = self._photo_path or _EXAMPLE_SOURCE
+        when = self._photo_time or datetime.now()
+        stem = render_name(template, source, self._start.value(), self._start.value() + self._count - 1, when)
+        self._example.setText(f"Example: {stem}{output_suffix(source)}")

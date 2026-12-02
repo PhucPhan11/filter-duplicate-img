@@ -847,3 +847,51 @@ def test_export_problems_are_reported(qtbot, tab, library, monkeypatch, tmp_path
     tab._export_button.click()
     wait_for_export(qtbot, tab)
     assert errors == ["PermissionError: denied"]
+
+
+# --- naming the copies -------------------------------------------------------
+
+
+def test_the_name_example_follows_the_template_start_and_preview(qtbot, library):
+    from datetime import datetime
+
+    shown = panel(qtbot)
+    assert shown._example.text() == "Example: IMG_1234.jpg"
+    shown._name_box.setCurrentText("Trip_{n}")
+    shown._start.setValue(7)
+    assert shown._example.text() == "Example: Trip_007.jpg"
+    shown.set_count(1000)  # numbers 7 to 1006 need four digits
+    assert shown._example.text() == "Example: Trip_0007.jpg"
+
+    shown._name_box.setCurrentText("{name}_{date}")
+    shown.set_preview(library["base"])
+    day = datetime.fromtimestamp(library["base"].stat().st_mtime).strftime("%Y-%m-%d")
+    assert shown._example.text() == f"Example: base_{day}.png"
+
+
+def test_a_preset_name_is_used_and_remembered_in_the_settings(qtbot):
+    shown = panel(qtbot, WatermarkSettings(name_template="{folder}_{n}", sequence_start=3))
+    assert shown.settings().name_template == "{folder}_{n}" and shown.settings().sequence_start == 3
+    with qtbot.waitSignal(shown.changed):
+        shown._name_box.setCurrentIndex(shown._name_box.findText("{date}_{n}"))
+    assert shown.settings().name_template == "{date}_{n}"
+
+
+def test_an_invalid_name_blocks_the_export(qtbot, tab, library, tmp_path):
+    tab.set_images([library["base"]])
+    ready_to_export(tab, tmp_path)
+    tab._panel._name_box.setCurrentText("x_{oops}")
+    assert not tab._export_button.isEnabled() and tab._problem.text().startswith("Unknown name part {oops}")
+    assert tab._panel._example.text() == ""
+    tab._panel._name_box.setCurrentText("")
+    assert tab._problem.text() == "The file name can't be empty."
+
+
+def test_the_tab_exports_with_the_chosen_names(qtbot, tab, library, tmp_path):
+    tab.set_images([library["rotated"], library["base"]])
+    out_dir = tmp_path / "out"
+    ready_to_export(tab, out_dir)
+    tab._panel._name_box.setCurrentText("Trip_{n}")
+    tab._export_button.click()
+    wait_for_export(qtbot, tab)
+    assert sorted(p.name for p in out_dir.iterdir()) == ["Trip_001.jpg", "Trip_002.png"]

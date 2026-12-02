@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,15 @@ from conftest import make_picture
 from dupimg.core import hashing, watermark
 from dupimg.core.hashing import UnsupportedForExport, load_full
 from dupimg.core.scanner import ImageFile
-from dupimg.core.watermark import ANCHORS, WatermarkSettings, apply_watermark, collect_images, export_watermarked
+from dupimg.core.watermark import (
+    ANCHORS,
+    WatermarkSettings,
+    apply_watermark,
+    collect_images,
+    export_watermarked,
+    render_name,
+    template_problem,
+)
 
 RED = (255, 0, 0, 255)
 
@@ -276,3 +285,74 @@ def test_text_is_drawn_even_without_arial(monkeypatch):
     finally:
         watermark._font.cache_clear()
     assert out.getbbox() is not None
+
+
+# --- naming the copies -------------------------------------------------------
+
+WHEN = datetime(2026, 11, 20, 14, 5, 9)
+
+
+def test_every_name_token_is_filled_in():
+    source = Path("C:/Trips/Da Lat/IMG_1234.jpg")
+    template = "{folder}-{name}-{date}-{time}-{n}"
+    assert render_name(template, source, 7, 10, WHEN) == "Da Lat-IMG_1234-2026-11-20-140509-007"
+
+
+@pytest.mark.parametrize(("total", "expected"), [(1, "001"), (999, "001"), (1500, "0001"), (100000, "000001")])
+def test_the_number_is_padded_to_fit_the_highest_number(total, expected):
+    assert render_name("{n}", Path("a.jpg"), 1, total, WHEN) == expected
+
+
+def test_characters_windows_forbids_are_replaced_and_an_empty_name_falls_back():
+    assert render_name('a:b/c<d>?"*|e', Path("x.jpg"), 1, 1, WHEN) == "a_b_c_d_____e"
+    assert render_name(" .. ", Path("x.jpg"), 1, 1, WHEN) == "x"
+
+
+@pytest.mark.parametrize(
+    ("template", "problem"),
+    [("{name}", ""), ("Trip_{n}", ""), ("plain", ""), ("", "The file name can't be empty."),
+     ("x_{nr}", "Unknown name part {nr}")],
+)  # fmt: skip
+def test_template_problems(template, problem):
+    assert template_problem(template).startswith(problem) and (problem or template_problem(template) == "")
+
+
+def test_an_invalid_template_stops_the_export_before_it_starts(library, tmp_path):
+    with pytest.raises(ValueError, match="Unknown name part"):
+        export_watermarked([scanned(library["base"])], tmp_path / "out", WatermarkSettings(text="x", name_template="{x}"))
+    assert not (tmp_path / "out").exists()
+
+
+def test_export_names_copies_in_list_order_with_their_own_extension(library, tmp_path):
+    settings = WatermarkSettings(text="x", name_template="Trip_{n}", sequence_start=5)
+    files = [scanned(library["base"]), scanned(library["broken"]), scanned(library["rotated"])]
+    result = export_watermarked(files, tmp_path / "out", settings)
+    # The broken file keeps its number (6), so numbers follow the list.
+    assert [dst.name for _src, dst in result.written] == ["Trip_005.png", "Trip_007.jpg"]
+
+
+def test_a_template_without_a_number_still_never_overwrites(library, tmp_path):
+    settings = WatermarkSettings(text="x", name_template="same")
+    result = export_watermarked([scanned(library["base"]), scanned(library["other"])], tmp_path / "out", settings)
+    assert [dst.name for _src, dst in result.written] == ["same.png", "same (2).png"]
+
+
+def test_date_comes_from_exif_or_else_the_modified_time(tmp_path):
+    with_exif = tmp_path / "with.jpg"
+    exif = Image.Exif()
+    exif[0x0132] = "2024:01:02 03:04:05"
+    make_picture(1).save(with_exif, exif=exif)
+    without = tmp_path / "without.png"
+    make_picture(2).save(without)
+    os.utime(without, (datetime(2023, 5, 6, 7, 8, 9).timestamp(),) * 2)
+
+    settings = WatermarkSettings(text="x", name_template="{date}_{time}")
+    result = export_watermarked([scanned(with_exif), scanned(without)], tmp_path / "out", settings)
+    assert [dst.name for _src, dst in result.written] == ["2024-01-02_030405.jpg", "2023-05-06_070809.png"]
+    assert load_full(with_exif).taken_at == datetime(2024, 1, 2, 3, 4, 5).timestamp()
+
+
+def test_naming_settings_are_remembered():
+    chosen = WatermarkSettings(text="x", name_template="{date}_{n}", sequence_start=42)
+    watermark.save_settings(chosen, None)
+    assert watermark.load_settings() == (chosen, None)

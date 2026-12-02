@@ -258,6 +258,7 @@ class WatermarkTab(QWidget):
     def _refresh(self) -> None:
         count = self._list.count()
         self._count.setText(plural(count, "image") if count else "")
+        self._panel.set_count(count)
         busy = self._worker is not None
         problem = "" if busy else self._problem_text()
         self._problem.setText(problem)

@@ -96,9 +96,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/core/hashing.py": {
-    "mtime": 1796180360.7136552,
-    "seen": 1796181002.9849374,
-    "ast_hash": "2a829626f3faeece2b735a8aec481701",
+    "mtime": 1796184082.3887682,
+    "seen": 1796184501.4645572,
+    "ast_hash": "23ac217c93f91ad10acb6f1dcb6986d0",
     "semantic_hash": ""
   },
   "src/dupimg/core/keeper.py": {
@@ -234,15 +234,15 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796182495.3090646,
-    "seen": 1796182581.707112,
-    "ast_hash": "86cdf2b87c79bef0e733f6e980bb6789",
+    "mtime": 1796184390.047992,
+    "seen": 1796184501.464662,
+    "ast_hash": "92cacb22719f30fdbdf0840369aecca6",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1796182495.2992241,
-    "seen": 1796182581.7071147,
-    "ast_hash": "58d289a5ca63cff55f7c600a0299ade9",
+    "mtime": 1796184388.2710977,
+    "seen": 1796184501.464665,
+    "ast_hash": "ea7f30180e60de624126c2821df8b953",
     "semantic_hash": ""
   },
   ".claude/settings.json": {
@@ -270,9 +270,9 @@
     "semantic_hash": ""
   },
   "tests/test_ui_widgets.py": {
-    "mtime": 1796182355.4023664,
-    "seen": 1796182581.707104,
-    "ast_hash": "5d34e7df1774628c970f896d4e17418f",
+    "mtime": 1796184339.5643167,
+    "seen": 1796184501.4646535,
+    "ast_hash": "d280e7cd0e88e7420b03b141e7af9b77",
     "semantic_hash": ""
   },
   "tests/test_ui_window.py": {
@@ -282,9 +282,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/core/watermark.py": {
-    "mtime": 1796182127.4767952,
-    "seen": 1796182581.70703,
-    "ast_hash": "0a5084f926d92f69b533fb709194993e",
+    "mtime": 1796184318.3948267,
+    "seen": 1796184501.4645789,
+    "ast_hash": "ab3a5ec91644249c156e5c36b13b494c",
     "semantic_hash": ""
   },
   "src/dupimg/ui/export_worker.py": {
@@ -294,21 +294,21 @@
     "semantic_hash": ""
   },
   "tests/test_watermark.py": {
-    "mtime": 1796182127.4792333,
-    "seen": 1796182581.7071092,
-    "ast_hash": "7d90b888ca93feb823251f145de6ec86",
+    "mtime": 1796184299.6594594,
+    "seen": 1796184501.4646592,
+    "ast_hash": "50a79e27962f7ddf24eb8c62e2468bf3",
     "semantic_hash": ""
   },
   "src/dupimg/ui/watermark_panel.py": {
-    "mtime": 1796182180.8741066,
-    "seen": 1796182581.7070715,
-    "ast_hash": "3a7a5f3389c39c12f67c8d3429ebeb9d",
+    "mtime": 1796184278.721071,
+    "seen": 1796184501.4646199,
+    "ast_hash": "42a04882f4789c2721827a408145d22b",
     "semantic_hash": ""
   },
   "src/dupimg/ui/watermark_tab.py": {
-    "mtime": 1796182459.777598,
-    "seen": 1796182581.7070744,
-    "ast_hash": "1a407e4ebeada4b329b96ca9689f0212",
+    "mtime": 1796184335.907775,
+    "seen": 1796184501.4646225,
+    "ast_hash": "36769ac1e98d6c6441407be30da11325",
     "semantic_hash": ""
   }
 }

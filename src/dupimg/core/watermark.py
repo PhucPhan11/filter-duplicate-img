@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -38,6 +40,8 @@ class WatermarkSettings:
     anchor: str = "bottom-right"
     margin: float = 0.02  # gap to the photo's edge, as a fraction of its shorter side
     jpeg_quality: int = 92
+    name_template: str = "{name}"  # names of the copies; see NAME_TOKENS
+    sequence_start: int = 1  # the number {n} gives the first file
 
     @property
     def is_empty(self) -> bool:
@@ -128,18 +132,69 @@ def _place(where: str, space: int, size: int, margin: int, before: tuple[str, st
 # --- export ----------------------------------------------------------------
 
 
-def _target(out_dir: Path, source: Path) -> Path:
-    """A path in `out_dir` for `source` that does not exist yet. RAW files become JPEG."""
-    suffix = ".jpg" if source.suffix.lower() in RAW_EXTENSIONS else source.suffix
-    candidate = out_dir / f"{source.stem}{suffix}"
+NAME_TOKENS = {
+    "name": "original file name",
+    "n": "sequence number (001, 002…)",
+    "date": "date taken, YYYY-MM-DD",
+    "time": "time taken, HHMMSS",
+    "folder": "original folder name",
+}
+_TOKEN = re.compile(r"\{([^{}]*)\}")
+_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def template_problem(template: str) -> str:
+    """Why `template` cannot name files, or "" if it can."""
+    if not template.strip():
+        return "The file name can't be empty."
+    for token in _TOKEN.findall(template):
+        if token not in NAME_TOKENS:
+            return f"Unknown name part {{{token}}}. Use {', '.join('{' + t + '}' for t in NAME_TOKENS)}."
+    return ""
+
+
+def render_name(template: str, source: Path, number: int, highest: int, when: datetime) -> str:
+    """The new file name (without extension) for `source`, from a valid template.
+
+    {n} is zero-padded to at least 3 digits, or as many as `highest` (the export's last number) has.
+    Characters Windows does not allow become "_"; an empty result falls back to the original name.
+    """
+    values = {
+        "name": source.stem,
+        "n": str(number).zfill(max(3, len(str(highest)))),
+        "date": when.strftime("%Y-%m-%d"),
+        "time": when.strftime("%H%M%S"),
+        "folder": source.parent.name,
+    }
+    name = _TOKEN.sub(lambda match: values.get(match.group(1), match.group(0)), template)
+    name = _FORBIDDEN.sub("_", name).strip(" .")
+    return name or source.stem
+
+
+def taken_or_modified(taken_at: float | None, path: Path) -> datetime:
+    """The capture time if known, otherwise the file's modified time."""
+    return datetime.fromtimestamp(taken_at if taken_at is not None else path.stat().st_mtime)
+
+
+def output_suffix(source: Path) -> str:
+    """The extension of the copy: the source's own, except RAW files, which become JPEG."""
+    return ".jpg" if source.suffix.lower() in RAW_EXTENSIONS else source.suffix
+
+
+def _target(out_dir: Path, source: Path, stem: str) -> Path:
+    """A path in `out_dir` named `stem` that does not exist yet."""
+    suffix = output_suffix(source)
+    candidate = out_dir / f"{stem}{suffix}"
     number = 2
     while candidate.exists():
-        candidate = out_dir / f"{source.stem} ({number}){suffix}"
+        candidate = out_dir / f"{stem} ({number}){suffix}"
         number += 1
     return candidate
 
 
-def _export_one(file: ImageFile, out_dir: Path, settings: WatermarkSettings, logo: Image.Image | None) -> Path:
+def _export_one(
+    file: ImageFile, out_dir: Path, settings: WatermarkSettings, logo: Image.Image | None, number: int, highest: int
+) -> Path:
     full = load_full(file.path)
     marked = apply_watermark(full.image, settings, logo)
     options: dict = {"format": full.format}
@@ -149,7 +204,8 @@ def _export_one(file: ImageFile, out_dir: Path, settings: WatermarkSettings, log
         options["icc_profile"] = full.icc
     if full.format in _QUALITY_FORMATS:
         options["quality"] = settings.jpeg_quality
-    target = _target(out_dir, file.path)
+    stem = render_name(settings.name_template, file.path, number, highest, taken_or_modified(full.taken_at, file.path))
+    target = _target(out_dir, file.path, stem)
     try:
         with target.open("xb") as handle:  # "x": never replace a file, even one created a moment ago
             marked.save(handle, **options)
@@ -168,15 +224,21 @@ def export_watermarked(
 ) -> ExportResult:
     """Write a watermarked copy of each image to `out_dir`, keeping its format and size.
 
+    Copies are named by `settings.name_template`; {n} counts from `sequence_start` in list order.
     Existing files are never overwritten: a name already taken gets " (2)", " (3)"…
-    A file whose size or mtime differs from `files` (it changed since it was listed) is not exported. One failure never stops the rest.
-    Raises OSError if `out_dir` cannot be created, or the logo cannot be read.
+    A file whose size or mtime differs from `files` (it changed since it was listed) is not exported.
+    One failure never stops the rest.
+    Raises OSError if `out_dir` cannot be created, or the logo cannot be read,
+    and ValueError if the name template is invalid.
     """
+    if problem := template_problem(settings.name_template):
+        raise ValueError(problem)
     files = list(files)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     logo = load_logo(settings.logo_path) if settings.logo_path else None
     result = ExportResult()
+    highest = settings.sequence_start + len(files) - 1  # sets the width of {n}
     for done, file in enumerate(files):
         if cancelled and cancelled():
             result.cancelled = True
@@ -188,7 +250,8 @@ def export_watermarked(
             result.failed.append((path, problem))
             continue
         try:
-            result.written.append((path, _export_one(file, out_dir, settings, logo)))
+            number = settings.sequence_start + done
+            result.written.append((path, _export_one(file, out_dir, settings, logo, number, highest)))
         except Exception as exc:  # one unreadable or unwritable photo must not stop the export
             result.failed.append((path, f"{type(exc).__name__}: {exc}"))
     else:

@@ -115,6 +115,7 @@ class FullImage:
     format: str  # Pillow format name to save as
     exif: bytes | None  # orientation already reset, since the pixels are upright
     icc: bytes | None
+    taken_at: float | None = None  # EXIF capture time, as a local timestamp
 
 
 def load_full(path: str | Path) -> FullImage:
@@ -132,11 +133,12 @@ def load_full(path: str | Path) -> FullImage:
             raise UnsupportedForExport("animated images are not exported")
         source_format = img.format
         icc = img.info.get("icc_profile")
+        taken_at = _taken_at(img.getexif())
         upright = ImageOps.exif_transpose(img)
         upright.load()
     exif = upright.getexif()
     exif.pop(_EXIF_ORIENTATION, None)
-    return FullImage(upright, source_format, exif.tobytes() if exif else None, icc)
+    return FullImage(upright, source_format, exif.tobytes() if exif else None, icc, taken_at)
 
 
 def perceptual_hash(path: str | Path, data: bytes | None = None) -> tuple[int, int, int]:

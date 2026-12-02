@@ -30,7 +30,14 @@ Stamps your logo and/or a line of text on any images, like Lightroom's export wa
 
 1. **Add images…**, **Add folder…** (subfolders included), or drop files and folders onto the tab.
 2. Choose a logo (a PNG with transparency works best) and/or type some text. Set the size, opacity, colour, margin and one of nine positions. Click an image in the list to preview the result on it.
-3. Choose where to save the copies, then **Export**.
+3. Optionally rename the copies under **File names**: pick a preset or type your own pattern, and set the number to start at. The example shows the result. Patterns mix your own text with:
+   - `{name}`: the original file name
+   - `{n}`: a sequence number in list order (`001`, `002`…, more digits when needed)
+   - `{date}` / `{time}`: when the photo was taken (`2026-11-20` / `140509`), or the file's modified time if unknown
+   - `{folder}`: the original's folder name
+
+   For example `Wedding_{date}_{n}` gives `Wedding_2026-11-20_001.jpg`. Only the copies get the new names.
+4. Choose where to save the copies, then **Export**.
 
 Copies keep each image's format, resolution, EXIF and colour profile. Camera RAW files are developed and saved as JPEG, and animated GIF/WebP files are skipped. Originals are never changed, and existing files are never overwritten (a name already taken gets ` (2)`). The settings and output folder are remembered in `%LOCALAPPDATA%\dupimg\watermark.json`.
 
