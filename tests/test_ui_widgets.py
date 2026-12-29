@@ -21,7 +21,9 @@ from dupimg.core.imaging.hashing import HashedImage
 from dupimg.core.dedupe.pipeline import ScanCancelled, ScanResult
 from dupimg.core.dedupe.review import ReviewSession
 from dupimg.core.imaging.scanner import ImageFile
+from dupimg.core.watermark import presets as logo_presets
 from dupimg.core.watermark.export import ExportResult
+from dupimg.core.watermark.presets import presets, save_preset
 from dupimg.core.watermark.settings import WatermarkSettings
 from dupimg.ui.common import dialogs, thumbnails
 from dupimg.ui.dedupe import image_card, scan_settings
@@ -687,6 +689,117 @@ def test_watermark_panel_reports_an_unreadable_logo(qtbot, tmp_path):
     assert shown.problem().startswith("The logo can't be read")
     shown._logo_box.setChecked(False)  # an unticked logo does not matter
     assert shown.problem() == ""
+
+
+def pick_logo(shown: WatermarkPanel, name: str) -> None:
+    """Choose a logo in the drop-down, by the name it shows."""
+    shown._logo_picker.setCurrentIndex(shown._logo_picker.findText(name))
+
+
+def logo_names(shown: WatermarkPanel) -> list[str]:
+    return [shown._logo_picker.itemText(index) for index in range(shown._logo_picker.count())]
+
+
+def preset_buttons(shown: WatermarkPanel) -> tuple[bool, bool]:
+    """Whether the logo can be saved as a preset, and removed from the presets."""
+    return button(shown, "Save as preset").isEnabled(), button(shown, "Remove preset").isEnabled()
+
+
+def test_picking_a_logo_preset_changes_only_the_logo(qtbot, library):
+    before = WatermarkSettings(
+        use_logo=True, logo_scale=0.4, logo_opacity=0.6, logo_anchor="top-left", logo_margin=0.05, use_text=False
+    )
+    shown = panel(qtbot, before)
+    shown.set_preview(library["base"])
+    blank = shown._preview.pixmap().toImage()
+    assert shown.problem() == "Choose a logo file." and preset_buttons(shown) == (False, False)
+    with qtbot.waitSignal(shown.changed):
+        pick_logo(shown, "Logo HT")
+    assert shown.settings() == replace(before, logo_path="builtin:Logo HT.png")
+    assert shown.problem() == "" and shown._preview.pixmap().toImage() != blank
+    assert preset_buttons(shown) == (False, False)  # it comes with the app
+
+    again = panel(qtbot, shown.settings())  # as after a restart
+    assert again._logo_picker.currentText() == "Logo HT" and again.problem() == ""
+
+
+def test_a_chosen_logo_can_be_saved_as_a_preset_and_removed(qtbot, monkeypatch, tmp_path):
+    logo = tmp_path / "Youth.png"
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (logo.as_posix(), ""))
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, use_text=False))
+    button(shown, "Choose logo…").click()
+    assert logo_names(shown)[-1] == "Youth.png" and preset_buttons(shown) == (True, False)
+
+    button(shown, "Save as preset").click()
+    saved = presets()[-1]
+    assert shown.settings().logo_path == saved.logo_path != str(logo)
+    assert logo_names(shown) == [preset.name for preset in presets()] and "Youth" in logo_names(shown)
+    assert preset_buttons(shown) == (False, True)
+
+    monkeypatch.setattr(logo_presets, "send2trash", lambda path: Path(path).unlink())
+    button(shown, "Remove preset").click()
+    assert shown.settings().logo_path is None and shown.problem() == "Choose a logo file."
+    assert "Youth" not in logo_names(shown) and preset_buttons(shown) == (False, False)
+    assert logo.exists()
+
+
+def test_the_logo_dialog_opens_at_the_chosen_file_but_not_in_the_presets_folder(qtbot, monkeypatch, tmp_path):
+    logo = tmp_path / "logo.png"
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    starts = []
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileName", lambda _parent, _title, start, _filter: starts.append(start) or ("", "")
+    )
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, logo_path=str(logo)))
+    assert shown._logo_picker.currentText() == "logo.png"  # a remembered file that is not a preset
+    button(shown, "Choose logo…").click()
+    pick_logo(shown, "Logo HT")
+    button(shown, "Choose logo…").click()
+    assert starts == [str(logo), ""]
+
+
+def test_a_preset_that_cannot_be_saved_or_removed_is_reported(qtbot, monkeypatch, tmp_path):
+    shown_errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, text: shown_errors.append(text))
+    logo = tmp_path / "logo.png"
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, logo_path=str(logo)))
+    logo.unlink()
+    button(shown, "Save as preset").click()
+    assert "could not be saved" in shown_errors.pop() and shown.settings().logo_path == str(logo)
+
+    Image.new("RGBA", (10, 10), "red").save(logo)
+    saved = save_preset(logo)
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, logo_path=saved.logo_path))
+    monkeypatch.setattr(logo_presets, "send2trash", lambda _path: (_ for _ in ()).throw(OSError("in use")))
+    button(shown, "Remove preset").click()
+    assert "in use" in shown_errors.pop() and shown.settings().logo_path == saved.logo_path
+
+
+def test_opening_the_logo_list_shows_icons_even_with_an_unreadable_preset(qtbot):
+    logo_presets.presets_dir().mkdir(parents=True)
+    (logo_presets.presets_dir() / "broken.png").write_bytes(b"not a png")
+    shown = panel(qtbot, WatermarkSettings(use_logo=True))
+    shown.show()
+    picker = shown._logo_picker
+    picker.showPopup()
+    picker.hidePopup()
+    icons = {picker.itemText(index): not picker.itemIcon(index).isNull() for index in range(picker.count())}
+    assert icons["Logo HT"] and not icons["broken"]
+
+
+def test_the_mouse_wheel_does_not_change_the_logo(qtbot, tmp_path):
+    Image.new("RGBA", (10, 10), "red").save(tmp_path / "other.png")
+    save_preset(tmp_path / "other.png")  # a second logo the wheel could move to
+    shown = panel(qtbot, WatermarkSettings(use_logo=True, logo_path="builtin:Logo HT.png"))
+    shown.show()
+    down = QWheelEvent(
+        QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, -120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+    )  # fmt: skip
+    QApplication.sendEvent(shown._logo_picker, down)
+    assert shown.settings().logo_path == "builtin:Logo HT.png"
 
 
 def test_watermark_panel_picks_a_colour(qtbot, monkeypatch):

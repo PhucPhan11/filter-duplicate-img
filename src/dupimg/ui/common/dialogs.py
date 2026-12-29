@@ -58,6 +58,10 @@ def show_export_error(parent: QWidget, message: str) -> None:
     QMessageBox.critical(parent, "Export failed", message)
 
 
+def show_preset_error(parent: QWidget, message: str) -> None:
+    QMessageBox.critical(parent, "Logo preset", message)
+
+
 def show_failed_exports(parent: QWidget, result: ExportResult) -> None:
     text = (
         f"{plural(len(result.written), 'image')} exported.\n"

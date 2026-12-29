@@ -6,8 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -34,8 +35,10 @@ from ...core.watermark.naming import (
     taken_or_modified,
     template_problem,
 )
+from ...core.watermark.presets import LOGO_EXTENSIONS, LogoPreset, presets, remove_preset, save_preset
 from ...core.watermark.render import apply_watermark, load_logo
 from ...core.watermark.settings import WatermarkSettings, settings_problem
+from ..common import dialogs
 from ..common.thumbnails import to_qimage
 from ..common.widgets import LabeledSlider
 from .anchor_picker import AnchorPicker
@@ -43,6 +46,8 @@ from .anchor_picker import AnchorPicker
 PREVIEW_SIZE = 420
 NAME_PRESETS = ("{name}", "{name}_wm", "{date}_{n}", "{folder}_{n}", "{date}_{time}_{name}")
 _EXAMPLE_SOURCE = Path("Photos/IMG_1234.jpg")  # shown when no image is previewed
+_LOGO_FILTER = "Images ({})".format(" ".join(f"*{ext}" for ext in LOGO_EXTENSIONS))
+_LOGO_ICON = 24
 
 
 def _percent_slider(limits, fraction: float, label: str, tooltip: str, scale: int = 100) -> LabeledSlider:
@@ -51,6 +56,62 @@ def _percent_slider(limits, fraction: float, label: str, tooltip: str, scale: in
     return LabeledSlider(
         limits, round(fraction * scale), lambda v: f"{label}: {v * 100 / scale:.{digits}f}%", tooltip
     )
+
+
+class LogoPicker(QComboBox):
+    """The logo presets, plus the chosen file when it is not one of them."""
+
+    def __init__(self, logo_path: str | None, parent=None) -> None:
+        super().__init__(parent)
+        self._presets: dict[str, LogoPreset] = {}
+        self.setPlaceholderText("No logo chosen")
+        self.setIconSize(QSize(_LOGO_ICON, _LOGO_ICON))
+        # A long file name must not widen the whole form.
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(16)
+        self.show_logo(logo_path)
+
+    def logo_path(self) -> str | None:
+        return self.currentData()
+
+    def preset(self) -> LogoPreset | None:
+        """The chosen preset, or None if the logo is an ordinary file or there is none."""
+        return self._presets.get(self.currentData())
+
+    def show_logo(self, logo_path: str | None) -> None:
+        """List the presets as they are now and choose this logo. `currentIndexChanged` is not emitted."""
+        self._presets = {preset.logo_path: preset for preset in presets()}
+        blocked = self.blockSignals(True)
+        self.clear()
+        for path, preset in self._presets.items():
+            self._add(preset.name, path, "Comes with the app" if preset.built_in else path)
+        if logo_path:
+            logo_path = str(Path(logo_path))  # the file dialog uses forward slashes, presets do not
+            if logo_path not in self._presets:
+                self._add(Path(logo_path).name, logo_path, logo_path)
+        self.setCurrentIndex(self.findData(logo_path) if logo_path else -1)
+        self.blockSignals(blocked)
+
+    def _add(self, name: str, path: str, tooltip: str) -> None:
+        self.addItem(name, path)
+        self.setItemData(self.count() - 1, tooltip, Qt.ItemDataRole.ToolTipRole)
+
+    def showPopup(self) -> None:
+        self._load_icons()  # only now: reading a large logo takes a moment
+        super().showPopup()
+
+    def _load_icons(self) -> None:
+        for index in range(self.count()):
+            if self.itemIcon(index).isNull():
+                try:
+                    logo = load_logo(self.itemData(index))
+                except Exception:  # an unreadable logo is reported when it is chosen
+                    continue
+                logo.thumbnail((_LOGO_ICON, _LOGO_ICON))
+                self.setItemIcon(index, QIcon(QPixmap.fromImage(to_qimage(logo))))
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()  # scrolling the form must not change the logo
 
 
 class WatermarkPanel(QWidget):
@@ -72,11 +133,13 @@ class WatermarkPanel(QWidget):
         self._logo_box = QGroupBox("Logo watermark")
         self._logo_box.setCheckable(True)
         self._logo_box.setChecked(settings.use_logo)
-        self._logo_edit = QLineEdit(settings.logo_path or "")
-        self._logo_edit.setPlaceholderText("No logo chosen")
-        self._logo_edit.setReadOnly(True)
+        self._logo_picker = LogoPicker(settings.logo_path)
         self._logo_button = QPushButton("Choose logo…")
         self._clear_logo_button = QPushButton("Clear")
+        self._save_preset_button = QPushButton("Save as preset")
+        self._save_preset_button.setToolTip("Keep a copy of this logo in the list.")
+        self._remove_preset_button = QPushButton("Remove preset")
+        self._remove_preset_button.setToolTip("Move the app's copy of this logo to the Recycle Bin.")
         self._logo_scale = _percent_slider((2, 60), settings.logo_scale, "Size", "Logo size, relative to the photo.")
         self._logo_opacity = _percent_slider((5, 100), settings.logo_opacity, "Opacity", "How strongly the logo shows.")
         self._logo_margin = _percent_slider((0, 20), settings.logo_margin, "Margin", "Distance from the photo's edge.")
@@ -131,7 +194,7 @@ class WatermarkPanel(QWidget):
     def settings(self) -> WatermarkSettings:
         return WatermarkSettings(
             use_logo=self._logo_box.isChecked(),
-            logo_path=self._logo_edit.text() or None,
+            logo_path=self._logo_picker.logo_path(),
             logo_scale=self._logo_scale.value() / 100,
             logo_opacity=self._logo_opacity.value() / 100,
             logo_anchor=self._logo_anchor.value(),
@@ -181,10 +244,17 @@ class WatermarkPanel(QWidget):
 
     def _lay_out(self) -> None:
         logo_row = QHBoxLayout()
-        logo_row.addWidget(self._logo_edit, 1)
+        logo_row.addWidget(self._logo_picker, 1)
         logo_row.addWidget(self._logo_button)
         logo_row.addWidget(self._clear_logo_button)
-        self._fill_section(self._logo_box, logo_row, (self._logo_scale, self._logo_opacity, self._logo_margin),
+        preset_row = QHBoxLayout()
+        preset_row.addStretch(1)
+        preset_row.addWidget(self._save_preset_button)
+        preset_row.addWidget(self._remove_preset_button)
+        logo_rows = QVBoxLayout()
+        logo_rows.addLayout(logo_row)
+        logo_rows.addLayout(preset_row)
+        self._fill_section(self._logo_box, logo_rows, (self._logo_scale, self._logo_opacity, self._logo_margin),
                            self._logo_anchor)  # fmt: skip
 
         text_row = QHBoxLayout()
@@ -222,7 +292,7 @@ class WatermarkPanel(QWidget):
         layout.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignTop)
 
     @staticmethod
-    def _fill_section(box: QGroupBox, first_row: QHBoxLayout, sliders, anchor: AnchorPicker) -> None:
+    def _fill_section(box: QGroupBox, first_row: QLayout, sliders, anchor: AnchorPicker) -> None:
         """A section: its first row across the top, sliders on the left, the position grid on the right."""
         grid = QGridLayout(box)
         grid.addLayout(first_row, 0, 0, 1, 2)
@@ -236,8 +306,11 @@ class WatermarkPanel(QWidget):
         grid.setColumnStretch(0, 1)
 
     def _connect(self) -> None:
+        self._logo_picker.currentIndexChanged.connect(self._reload_logo)
         self._logo_button.clicked.connect(self._choose_logo)
         self._clear_logo_button.clicked.connect(self._clear_logo)
+        self._save_preset_button.clicked.connect(self._save_preset)
+        self._remove_preset_button.clicked.connect(self._remove_preset)
         self._color_button.clicked.connect(self._choose_color)
         self._text_edit.textChanged.connect(self._on_change)
         for box in (self._logo_box, self._text_box):
@@ -254,24 +327,44 @@ class WatermarkPanel(QWidget):
     # --- reacting ----------------------------------------------------------
 
     def _choose_logo(self) -> None:
-        path, _filter = QFileDialog.getOpenFileName(
-            self, "Choose a logo", self._logo_edit.text(), "Images (*.png *.webp *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)"
-        )
+        start = "" if self._logo_picker.preset() else self._logo_picker.logo_path() or ""
+        path, _filter = QFileDialog.getOpenFileName(self, "Choose a logo", start, _LOGO_FILTER)
         if path:
-            self._logo_edit.setText(path)
-            self._reload_logo()
+            self._set_logo(path)
 
     def _clear_logo(self) -> None:
-        self._logo_edit.clear()
+        self._set_logo(None)
+
+    def _save_preset(self) -> None:
+        try:
+            preset = save_preset(self._logo_picker.logo_path())
+        except OSError as exc:
+            dialogs.show_preset_error(self, f"The logo could not be saved as a preset.\n\n{exc}")
+        else:
+            self._set_logo(preset.logo_path)
+
+    def _remove_preset(self) -> None:
+        try:
+            remove_preset(self._logo_picker.preset())
+        except Exception as exc:  # send2trash raises platform-specific errors
+            dialogs.show_preset_error(self, f"The preset could not be removed.\n\n{exc}")
+        else:
+            self._set_logo(None)
+
+    def _set_logo(self, logo_path: str | None) -> None:
+        self._logo_picker.show_logo(logo_path)
         self._reload_logo()
 
     def _reload_logo(self) -> None:
         self._logo, self._logo_error = None, ""
-        if path := self._logo_edit.text():
+        if path := self._logo_picker.logo_path():
             try:
                 self._logo = load_logo(path)
             except Exception as exc:
                 self._logo_error = f"The logo can't be read: {exc}"
+        preset = self._logo_picker.preset()
+        self._save_preset_button.setEnabled(self._logo is not None and preset is None)
+        self._remove_preset_button.setEnabled(preset is not None and not preset.built_in)
         self._on_change()
 
     def _choose_color(self) -> None:

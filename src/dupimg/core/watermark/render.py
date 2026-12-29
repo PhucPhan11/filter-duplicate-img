@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .presets import logo_file
 from .settings import ANCHORS, WatermarkSettings
 
 # Modes kept as they are; anything else is saved as RGB, or RGBA if it has transparency.
@@ -25,8 +26,9 @@ def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default(size)
 
 
-def load_logo(path: str | Path) -> Image.Image:
-    with Image.open(path) as logo:
+def load_logo(logo_path: str | Path) -> Image.Image:
+    """Read the logo a `WatermarkSettings.logo_path` stands for: a built-in one, or a file."""
+    with Image.open(logo_file(logo_path)) as logo:
         return logo.convert("RGBA")
 
 

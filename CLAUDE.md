@@ -34,7 +34,7 @@ Each layer is split by feature. Package `__init__.py` files re-export nothing: i
 | `core/imaging/` | `scanner` (finding files, `ImageFile`, `file_problem`), `decode` (every image decode: `load_upright`, `load_full`, RAW, HEIC, EXIF capture time), `hashing` (`HashedImage`, `hash_file`) |
 | `core/dedupe/` | `structures`, `grouping` (`build_groups`, `blurry_group`), `bursts` (`burst_pairs`), `keeper`, `pipeline` (`run_scan`), `cache`, `review` (`ReviewSession`), `actions` (Recycle Bin), `cli` (run by `core/__main__.py`) |
 | `core/ai/` | optional AI analysis |
-| `core/watermark/` | `settings`, `naming`, `render`, `export` |
+| `core/watermark/` | `settings`, `presets` (logos ready to pick), `naming`, `render`, `export` |
 | `ui/common/` | `thumbnails`, `dialogs`, `widgets` (`LabeledSlider`) |
 | `ui/dedupe/` | `tab` (`DuplicatesTab`) and its widgets, `compare_dialog`, `scan_worker` |
 | `ui/watermark/` | `tab` (`WatermarkTab`), `panel`, `anchor_picker`, `export_worker` |
@@ -104,6 +104,7 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 - **Originals are never written, and no existing file is overwritten**: the target name gets ` (2)`, ` (3)`… and is opened with mode `"x"`; a partial file is deleted if saving fails. A file whose size or mtime changed since the scan is skipped (`scanner.file_problem`), and one failure never stops the batch. An unreadable logo or output folder raises before any file is written.
 - Copies are named by `render_name(settings.name_template, …)` (tokens in `NAME_TOKENS`; `template_problem` validates, and `export_watermarked` raises `ValueError` on an invalid template before writing anything). `{n}` is `sequence_start` + the file's position in the list, so numbers follow list order even when a file fails; its padding comes from the highest number. `{date}`/`{time}` use `FullImage.taken_at` (EXIF), else mtime. The name still goes through `_target`, so the never-overwrite rule holds for every template. The panel's example uses the same functions.
 - The logo and the text are separate marks, each switched on by `use_logo` / `use_text` and with its own `*_opacity`, `*_anchor` and `*_margin`. `apply_watermark` draws each on its own small layer, faded by its opacity, and stacks marks that share an anchor (logo above text, using the first one's margin). Sizes and margins are fractions of the photo's shorter side, so the panel's small preview matches the full-size export. `settings_problem` is the one place that says whether the ticked marks are usable; the panel and `export_watermarked` both use it.
+- **Logo presets (`presets.py`) are only a logo, never its size or position.** Built-in ones are the images in `core/watermark/logos/` (adding a file there adds a preset; the repo is public) and are stored in `logo_path` as `builtin:<file name>`, so the choice survives moving the app. The user's own are copies in `%LOCALAPPDATA%\dupimg\logos`, stored as plain paths. Always read a `logo_path` through `render.load_logo` or `presets.logo_file`, never with `Path` or `Image.open`. `save_preset` never overwrites a preset or saves the same content twice, and `remove_preset` uses `send2trash`, as the copy may be the only one left.
 - Settings and the last output folder are saved as JSON at `%LOCALAPPDATA%\dupimg\watermark.json`; invalid values fall back to defaults one field at a time. `_upgrade` reads files from before the marks were separate (shared `opacity`/`anchor`/`margin`, no `use_*`): keep it when renaming fields.
 
 ### Review state (`core/dedupe/review.py`)
@@ -122,7 +123,7 @@ Tests monkeypatch `actions.send2trash`; do not let tests send real files to the 
 - `group_list.py`, `group_view.py` and `image_card.py`: the groups on the left (`session.listed`), the selected group on the right, and one image in it.
 - `compare_dialog.py`: **Compare closely…** opens a modal `CompareDialog` of the group; zooming or panning one `ZoomView` moves the others to the same spot in fractions of the photo. It uses its own `ThumbnailLoader` at `COMPARE_SIZE`, so the large previews are dropped when it closes. Its Remove boxes emit the same `remove_toggled` as the cards, and `tab._on_remove_toggled` sets both back from `session.marked`, so the keep-one rule applies.
 
-`WatermarkTab` (`ui/watermark/tab.py`) owns its image list (lazy thumbnails, drag & drop), output folder and Export/Cancel; `panel.py` is the settings form and live preview, with `anchor_picker.py`'s 3 × 3 position grid for each mark.
+`WatermarkTab` (`ui/watermark/tab.py`) owns its image list (lazy thumbnails, drag & drop), output folder and Export/Cancel; `panel.py` is the settings form and live preview, with `anchor_picker.py`'s 3 × 3 position grid for each mark. Its `LogoPicker` lists the presets, plus the chosen file when it is not one; each item's data is the `logo_path`.
 
 `ui/common/dialogs.py` holds every message box. Replace its functions to drive the window in a script.
 
@@ -143,7 +144,7 @@ To exercise the window in a script without a display, set `QT_QPA_PLATFORM=offsc
 
 ## Not yet built
 
-PyInstaller `.exe` packaging (`__main__.main` already calls `multiprocessing.freeze_support()` for it).
+PyInstaller `.exe` packaging (`__main__.main` already calls `multiprocessing.freeze_support()` for it). It must include the data files `core/ai/aesthetic_b32.npy` and `core/watermark/logos/`.
 
 ## graphify
 

@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from dupimg.core.dedupe import actions
 from dupimg.core.ai import models
+from dupimg.core.watermark import presets
 
 REAL_MODELS_DIR = models.models_dir()
 
@@ -29,7 +30,8 @@ def forbid(what: str):
 def isolate_from_this_computer(tmp_path_factory, monkeypatch):
     """Keep tests away from the real hash cache, the Recycle Bin and the network."""
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path_factory.mktemp("appdata")))
-    monkeypatch.setattr(actions, "send2trash", forbid("use the real Recycle Bin"))
+    for module in (actions, presets):
+        monkeypatch.setattr(module, "send2trash", forbid("use the real Recycle Bin"))
     monkeypatch.setattr(urllib.request, "urlopen", forbid("use the network"))
 
 

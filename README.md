@@ -31,7 +31,9 @@ Hashes are cached in `%LOCALAPPDATA%\dupimg\cache.db`, so later scans only read 
 Stamps your logo and/or a line of text on any images, like Lightroom's export watermark. No scan is needed.
 
 1. **Add images…**, **Add folder…** (subfolders included), or drop files and folders onto the tab.
-2. Tick **Logo watermark**, **Text watermark**, or both. Each has its own size, opacity, margin and one of nine positions, so you can put the logo in one corner and the text in another; if both use the same position, the logo sits above the text. Choose the logo file (a PNG with transparency works best) and type the text and pick its colour. Click an image in the list to preview the result on it.
+2. Tick **Logo watermark**, **Text watermark**, or both. Each has its own size, opacity, margin and one of nine positions, so you can put the logo in one corner and the text in another; if both use the same position, the logo sits above the text. Pick a logo from the list, or **Choose logo…** for any other file (a PNG with transparency works best); type the text and pick its colour. Click an image in the list to preview the result on it.
+
+   **Logo presets:** the list starts with the logos that come with the app. **Save as preset** adds the logo you chose by copying it to `%LOCALAPPDATA%\dupimg\logos`, so it still works if the original file moves; **Remove preset** sends that copy to the Recycle Bin. A preset is only the logo: size, opacity, margin and position stay as you set them.
 3. Optionally rename the copies under **File names**: pick a preset or type your own pattern, and set the number to start at. The example shows the result. Patterns mix your own text with:
    - `{name}`: the original file name
    - `{n}`: a sequence number in list order (`001`, `002`…, more digits when needed)

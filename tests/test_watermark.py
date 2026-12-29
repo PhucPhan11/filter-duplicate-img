@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageCms
 
 from conftest import make_picture
 from dupimg.core.imaging import decode
+from dupimg.core.watermark import presets as logo_presets
 from dupimg.core.watermark import render
 from dupimg.core.watermark import settings as wm_settings
 from dupimg.core.imaging.decode import UnsupportedForExport, load_full
@@ -15,7 +16,8 @@ from dupimg.core.imaging.scanner import ImageFile
 from dupimg.core.watermark import export
 from dupimg.core.watermark.export import ExportResult, collect_images, export_watermarked
 from dupimg.core.watermark.naming import render_name, template_problem
-from dupimg.core.watermark.render import apply_watermark
+from dupimg.core.watermark.presets import LogoPreset, presets, remove_preset, save_preset
+from dupimg.core.watermark.render import apply_watermark, load_logo
 from dupimg.core.watermark.settings import ANCHORS, WatermarkSettings
 
 RED = (255, 0, 0, 255)
@@ -425,6 +427,121 @@ def test_an_unreadable_logo_stops_the_export_before_it_starts(library, tmp_path)
     settings = WatermarkSettings(use_logo=True, use_text=False, logo_path=str(tmp_path / "missing.png"))
     with pytest.raises(OSError):
         export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+
+
+# --- logo presets ----------------------------------------------------------
+
+LOGO_HT = LogoPreset("Logo HT", "builtin:Logo HT.png", True)
+
+
+def logo_at(path: Path, colour=RED) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (40, 20), colour).save(path)
+    return path
+
+
+def test_the_built_in_logos_can_be_picked_and_read():
+    assert LOGO_HT in presets()
+    for preset in presets():  # nothing has been saved, so these all come with the app
+        logo = load_logo(preset.logo_path)
+        assert preset.built_in and logo.mode == "RGBA"
+        assert logo.getchannel("A").getextrema() == (0, 255)  # a cut-out, not a filled rectangle
+
+
+@pytest.mark.parametrize("limit", [4, 0], ids=["inline", "process pool"])
+def test_export_stamps_a_built_in_logo(library, tmp_path, monkeypatch, limit):
+    monkeypatch.setattr(export, "_INLINE_LIMIT", limit)
+    settings = WatermarkSettings(
+        use_logo=True, use_text=False, logo_path=LOGO_HT.logo_path, logo_scale=0.5, logo_opacity=1.0,
+        logo_anchor="top-left", logo_margin=0.0,
+    )  # fmt: skip
+    result = export_watermarked([scanned(library["base"])], tmp_path / "out", settings)
+    assert result.failed == []
+    with Image.open(result.written[0][1]) as img:  # 640 x 480, so the logo covers 240 x 240
+        r, g, b = img.getpixel((120, 30))[:3]  # the pale blue sky above the cross
+    assert abs(r - 193) < 6 and abs(g - 221) < 6 and abs(b - 235) < 6
+
+
+def test_a_saved_preset_outlives_the_original_file(tmp_path):
+    original = logo_at(tmp_path / "Downloads" / "Youth.v2.png")
+    content = original.read_bytes()
+    saved = save_preset(original)
+    original.unlink()
+    assert (saved.name, saved.built_in) == ("Youth.v2", False)
+    assert presets()[-1] == saved and presets()[0].built_in
+    assert Path(saved.logo_path).read_bytes() == content
+    assert load_logo(saved.logo_path).size == (40, 20)
+
+
+def test_a_logo_that_is_already_a_preset_is_not_saved_twice(tmp_path):
+    original = logo_at(tmp_path / "logo.png")
+    saved = save_preset(original)
+    assert save_preset(original) == save_preset(saved.logo_path) == saved
+    copy = tmp_path / "church.png"
+    copy.write_bytes((logo_presets.BUILT_IN_DIR / "Logo HT.png").read_bytes())
+    assert save_preset(copy) == LOGO_HT
+    assert [preset for preset in presets() if not preset.built_in] == [saved]
+
+
+def test_presets_never_share_a_name_or_replace_each_other(tmp_path):
+    first = save_preset(logo_at(tmp_path / "a" / "logo.png", "red"))
+    before = Path(first.logo_path).read_bytes()
+    second = save_preset(logo_at(tmp_path / "b" / "LOGO.png", "blue"))
+    third = save_preset(logo_at(tmp_path / "c" / "logo.webp", "green"))
+    like_built_in = save_preset(logo_at(tmp_path / "d" / "Logo HT.png", "white"))
+    assert [first.name, second.name, third.name] == ["logo", "LOGO (2)", "logo (3)"]
+    assert like_built_in.name == "Logo HT (2)"
+    assert Path(first.logo_path).read_bytes() == before
+
+
+def test_other_files_in_the_presets_folder_are_ignored(tmp_path):
+    saved = save_preset(logo_at(tmp_path / "logo.png"))
+    folder = logo_presets.presets_dir()
+    (folder / "notes.txt").write_text("not a logo")
+    (folder / "folder.png").mkdir()
+    assert [preset for preset in presets() if not preset.built_in] == [saved]
+
+
+def test_a_failed_save_leaves_no_partial_preset(tmp_path, monkeypatch):
+    original = logo_at(tmp_path / "logo.png")
+    real_open = Path.open
+
+    class FullDisk:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self._handle.close()
+
+        def write(self, data):
+            self._handle.write(data[:5])
+            raise OSError("disk full")
+
+    def open_(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        return FullDisk(handle) if mode == "xb" else handle
+
+    monkeypatch.setattr(Path, "open", open_)
+    with pytest.raises(OSError, match="disk full"):
+        save_preset(original)
+    assert list(logo_presets.presets_dir().iterdir()) == []
+
+
+def test_removing_a_preset_sends_only_the_apps_copy_to_the_recycle_bin(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(logo_presets, "send2trash", sent.append)
+    saved = save_preset(logo_at(tmp_path / "logo.png"))
+    remove_preset(saved)
+    assert sent == [saved.logo_path] and Path(sent[0]).parent == logo_presets.presets_dir()
+    with pytest.raises(ValueError, match="comes with the app"):
+        remove_preset(LOGO_HT)
+    assert len(sent) == 1
+
+
+# --- choosing the images ---------------------------------------------------
 
 
 def test_collect_images_searches_folders_keeps_order_and_skips_the_rest(library, tmp_path):
