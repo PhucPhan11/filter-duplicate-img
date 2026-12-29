@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 
@@ -88,7 +90,11 @@ class ScanSettings(QWidget):
             )
         else:
             box.setEnabled(False)
-            box.setToolTip("Needs the optional AI packages: uv sync --extra ai")
+            box.setToolTip(
+                "Not included in the .exe. The README explains how to run dupimg with AI."
+                if getattr(sys, "frozen", False)
+                else "Needs the optional AI packages: uv sync --extra ai"
+            )
         return box
 
     def _on_ai_toggled(self, checked: bool) -> None:
