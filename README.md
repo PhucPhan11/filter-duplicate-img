@@ -8,12 +8,24 @@ Supported files: JPEG, PNG, WebP, BMP, GIF, TIFF, HEIC, and camera RAW (ARW, CR2
 
 ## Run
 
+### Windows .exe, no Python needed
+
+1. Sign in to GitHub, open the latest green run of [CI on `main`](https://github.com/PhucPhan11/filter-duplicate-img/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess), and download **dupimg-windows** at the bottom of its page. GitHub keeps each download for 90 days.
+2. Unzip it, keep the `dupimg` folder together, and double-click `dupimg.exe` inside.
+3. Windows may say it protected your PC, because the file is not signed. **More info**, then **Run anyway** starts it.
+
+It does everything except [AI analysis](#ai-analysis-optional), which needs the version below. The licences of the software inside are in its `licenses` folder.
+
+### With Python
+
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
 uv run python -m dupimg
 ```
+
+### Using it
 
 1. **Add folder…** for each folder to search (subfolders are included), then **Scan**.
 2. Pick a group on the left. The suggested keeper (highest resolution, then lossless format, larger file, older file) is marked **Keep**; the rest are marked **Remove**. Click a button to flip it, or **Keep all in this group** to skip the group. **Compare closely…** shows every photo of the group side by side: scroll to zoom and drag to move, and all of them follow, so you can check eyes and focus on the same spot.
@@ -72,6 +84,14 @@ uv run python -m dupimg.core "C:\path\to\photos" --no-bursts
 ```bash
 uv run pytest
 uv run --extra ai pytest --cov    # with coverage, which must be above 95% (needs the AI packages)
+```
+
+GitHub runs them for every pull request and every push to `main` ([`ci.yml`](.github/workflows/ci.yml)), on Windows with Python 3.11 and 3.14. It also builds the Python package and the `.exe`, and checks that each one scans, exports and opens.
+
+To build the `.exe` yourself, into `dist/dupimg/`:
+
+```bash
+uv run --group build pyinstaller packaging/dupimg.spec
 ```
 
 ## Layout

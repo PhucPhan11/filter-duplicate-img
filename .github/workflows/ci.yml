@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its older run. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # it waits for the windowed .exe to finish; PowerShell does not
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"] # the oldest supported, and the newest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --extra ai
+      # The tests block the network, so the models have to be here before they start.
+      - id: models
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\dupimg\models
+          key: ai-models-${{ hashFiles('src/dupimg/core/ai/models.py') }}
+      - name: Download the AI models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: uv run --no-sync python -c "from dupimg.core.ai import models; models.download(models.missing())"
+      - run: uv run --no-sync pytest --cov -rs
+
+  package:
+    name: Python package
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+      - run: uv build
+      - name: Install the wheel in a clean environment
+        run: |
+          uv venv "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean" dist/*.whl
+      - name: Check the installed app
+        working-directory: ${{ runner.temp }} # away from the source code
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          status=0
+          clean/Scripts/python -m dupimg --self-test report.txt || status=$?
+          cat report.txt
+          exit $status
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dupimg-python-package
+          path: dist
+          if-no-files-found: error
+
+  exe:
+    name: Windows .exe
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked --group build --no-dev
+      - run: uv run --no-sync pyinstaller packaging/dupimg.spec
+      - name: Check the .exe, without Python on the PATH
+        timeout-minutes: 5
+        run: |
+          status=0
+          env PATH="/c/Windows/System32:/c/Windows" dist/dupimg/dupimg.exe --self-test report.txt || status=$?
+          cat report.txt
+          exit $status
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dupimg-windows
+          path: dist # holds only the dupimg folder
+          if-no-files-found: error
