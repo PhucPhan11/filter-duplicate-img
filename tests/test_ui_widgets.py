@@ -1,5 +1,6 @@
 """Each widget on its own, with real Qt widgets and no display."""
 
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -119,6 +120,14 @@ def test_ai_can_only_be_switched_on_when_its_packages_are_installed(qtbot, monke
         assert not settings._ai_box.isEnabled()
         settings.set_scanning(False)  # the end of a scan must not enable a missing feature
         assert settings._ai_box.isEnabled() is installed
+
+
+def test_the_exe_says_ai_is_not_included_instead_of_how_to_install_it(qtbot, monkeypatch):
+    monkeypatch.setattr(scan_settings.ai, "installed", lambda: False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)  # set by PyInstaller
+    settings = ScanSettings()
+    qtbot.addWidget(settings)
+    assert not settings._ai_box.isEnabled() and "Not included in the .exe" in settings._ai_box.toolTip()
 
 
 def test_progress_shows_downloads_larger_than_a_32_bit_number(qtbot):

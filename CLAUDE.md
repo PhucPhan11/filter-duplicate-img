@@ -19,6 +19,8 @@ uv run pytest                                  # all tests
 uv run --extra ai pytest --cov                 # all tests with line + branch coverage; fails at 95% or below (needs the AI packages)
 uv run pytest tests/test_core.py::test_groups_from_real_files       # one test
 uv run pytest -k keeper                        # tests matching a name
+uv run python -m dupimg --self-test report.txt [photo folder]       # check that this copy works; exit code 0 or 1
+uv run --group build pyinstaller packaging/dupimg.spec              # build dist/dupimg/dupimg.exe
 ```
 
 There is no linter or formatter configured.
@@ -39,6 +41,7 @@ Each layer is split by feature. Package `__init__.py` files re-export nothing: i
 | `ui/dedupe/` | `tab` (`DuplicatesTab`) and its widgets, `compare_dialog`, `scan_worker` |
 | `ui/watermark/` | `tab` (`WatermarkTab`), `panel`, `anchor_picker`, `export_worker` |
 | `ui/main_window.py` | the two tabs, the shared status bar and `ThumbnailLoader` |
+| `selftest.py` | the check CI runs on the built package and `.exe` (`--self-test`) |
 
 `imaging` is shared: `dedupe`, `ai` and `watermark` use it, and it imports none of them (only `Analysis`, for typing).
 
@@ -142,9 +145,14 @@ Background work:
 
 To exercise the window in a script without a display, set `QT_QPA_PLATFORM=offscreen` and point `LOCALAPPDATA` at a temp directory so the real hash cache is not touched. Text renders as boxes in offscreen screenshots (no fonts); layout and behaviour are still valid.
 
-## Not yet built
+## CI and packaging
 
-PyInstaller `.exe` packaging (`__main__.main` already calls `multiprocessing.freeze_support()` for it). It must include the data files `core/ai/aesthetic_b32.npy` and `core/watermark/logos/`.
+`.github/workflows/ci.yml` runs on Windows for pull requests and pushes to `main`: all tests with coverage on Python 3.11 and 3.14 (with the AI models, cached by the hash of `models.py`), the Python package, and, once the tests pass, the `.exe`.
+
+- **Tests cannot see a broken build**, so the package and the `.exe` each run `dupimg --self-test` (`selftest.py`): it scans and exports through worker processes, reads the data files and HEIC, and opens the window. `decode.py` ignores a missing HEIC library, so without this a bad build would lose HEIC silently. When a feature needs a new library or data file, make the self-test use it.
+- **`packaging/dupimg.spec` builds a folder, not a single file, without the AI packages** (`AI_PACKAGES`). Data files inside the package are collected automatically. `packaging/launch.py` is its entry script, as `__main__.py` uses relative imports. `main` must call `multiprocessing.freeze_support()` first, or every worker process opens a window.
+- The `.exe` has no console: `sys.stdout` is `None`, and PowerShell does not wait for it to finish (bash does).
+- PyInstaller is in the `build` dependency group, which `uv sync` does not install. Run `uv lock` with a current `uv`: an older one rewrites `uv.lock` in an older format.
 
 ## graphify
 

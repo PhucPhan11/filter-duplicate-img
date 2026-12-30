@@ -30,6 +30,10 @@ dev = [
     "pytest-cov>=6",
     "pytest-qt>=4.4",
 ]
+# Only for building the Windows .exe: uv run --group build pyinstaller packaging/dupimg.spec
+build = [
+    "pyinstaller>=6.15",
+]
 
 [build-system]
 requires = ["hatchling"]

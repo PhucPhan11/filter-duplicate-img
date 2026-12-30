@@ -6,9 +6,9 @@
     "semantic_hash": ""
   },
   "pyproject.toml": {
-    "mtime": 1796219666.2233987,
-    "seen": 1796223631.5582063,
-    "ast_hash": "19b46a8f53f6f8c68bd3962e210d072d",
+    "mtime": 1798557251.9000862,
+    "seen": 1798558019.3566453,
+    "ast_hash": "9c8e3cf12f9c8c2b5ec851b65954c383",
     "semantic_hash": ""
   },
   "src/dupimg/__init__.py": {
@@ -18,9 +18,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/__main__.py": {
-    "mtime": 1791298246.9719508,
-    "seen": 1796223631.5582128,
-    "ast_hash": "9e62ff5e69207381e62098df27813fa6",
+    "mtime": 1798557221.7078955,
+    "seen": 1798558019.3566506,
+    "ast_hash": "624977141b9f165c9fe5867a0ab025f4",
     "semantic_hash": ""
   },
   "src/dupimg/core/__init__.py": {
@@ -120,15 +120,15 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1798550512.308643,
-    "seen": 1798550517.2585225,
-    "ast_hash": "f8e05da06f185f432a8cc3b476d18d6d",
+    "mtime": 1798557826.3897407,
+    "seen": 1798558019.3568091,
+    "ast_hash": "3c6eef315e70ece3fe2e51786766d347",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1798550512.3076463,
-    "seen": 1798550517.2585247,
-    "ast_hash": "a04c8b40c9df6ddc1ae7a777c5118ed8",
+    "mtime": 1798557826.3877656,
+    "seen": 1798558019.3568113,
+    "ast_hash": "d42053ea5d7d4a0abced84711d3b5c55",
     "semantic_hash": ""
   },
   ".claude/settings.json": {
@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "tests/test_ui_widgets.py": {
-    "mtime": 1798550429.7101576,
-    "seen": 1798550517.258515,
-    "ast_hash": "2da80a0a1fce1ce002131fbf6322ce83",
+    "mtime": 1798557251.8980868,
+    "seen": 1798558019.3568025,
+    "ast_hash": "b311e9a22071ba7ba017c9a39b6ce3e7",
     "semantic_hash": ""
   },
   "tests/test_ui_window.py": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "src/dupimg/ui/dedupe/scan_settings.py": {
-    "mtime": 1796219666.248586,
-    "seen": 1796223631.5583198,
-    "ast_hash": "f6a25a48f1b5d0aa02946d187c7f7a41",
+    "mtime": 1798557249.5819817,
+    "seen": 1798558019.356742,
+    "ast_hash": "90a0e8b285a6c281a0a2d27c401c577d",
     "semantic_hash": ""
   },
   "src/dupimg/ui/dedupe/scan_worker.py": {
@@ -435,6 +435,30 @@
     "mtime": 1798550280.1495166,
     "seen": 1798550517.25853,
     "ast_hash": "eaccfd618345d872b7b542b1905337e2",
+    "semantic_hash": ""
+  },
+  ".github/workflows/ci.yml": {
+    "mtime": 1798557794.6550117,
+    "seen": 1798558019.3566337,
+    "ast_hash": "220c57f13e05dd554a6c4c6b13917878",
+    "semantic_hash": ""
+  },
+  "packaging/launch.py": {
+    "mtime": 1798557542.1803439,
+    "seen": 1798558019.3566422,
+    "ast_hash": "4c3f295ec0a8caa139b91d8be6c58107",
+    "semantic_hash": ""
+  },
+  "src/dupimg/selftest.py": {
+    "mtime": 1798557459.955718,
+    "seen": 1798558019.3567142,
+    "ast_hash": "8283aef6fc8fc5d81f2c9c507a65d412",
+    "semantic_hash": ""
+  },
+  "tests/test_selftest.py": {
+    "mtime": 1798557459.9577234,
+    "seen": 1798558019.3568,
+    "ast_hash": "afffe20177ea7e072c8a6cbe75a882df",
     "semantic_hash": ""
   }
 }
